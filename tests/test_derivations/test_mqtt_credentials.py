@@ -67,3 +67,45 @@ class TestStrongSecretGuard:
 
     def test_strong_ok(self):
         require_strong_secret("0123456789abcdef0123456789abcdef")
+
+
+class TestWebPassword:
+    """The console adapters' Tasmota WebPassword shares the MQTT core."""
+
+    def test_is_sha256_of_secret_label_id(self):
+        import hashlib
+
+        from gdoc2netcfg.derivations.mqtt_credentials import web_password
+
+        expected = hashlib.sha256(b"testsecretweb:rpi5_console_iot").hexdigest()
+        assert web_password("testsecret", _host("rpi5-console.iot")) == expected
+
+    def test_never_equals_the_mqtt_password_for_the_same_secret(self):
+        from gdoc2netcfg.derivations.mqtt_credentials import web_password
+
+        host = _host("rpi5-console.iot")
+        assert web_password("testsecret", host) != password("testsecret", host)
+
+    def test_differs_per_host(self):
+        from gdoc2netcfg.derivations.mqtt_credentials import web_password
+
+        assert web_password("testsecret", _host("a-console.iot")) != \
+            web_password("testsecret", _host("b-console.iot"))
+
+    def test_label_that_could_be_part_of_an_id_is_refused(self):
+        from gdoc2netcfg.derivations.mqtt_credentials import derive
+
+        with pytest.raises(ValueError, match="outside"):
+            derive("testsecret", _host("rpi5.iot"), "web_")
+
+    def test_unlabelled_derive_is_the_mqtt_password(self):
+        from gdoc2netcfg.derivations.mqtt_credentials import derive
+
+        host = _host("rpi5.iot")
+        assert derive("testsecret", host) == password("testsecret", host)
+
+    def test_strong_secret_message_names_the_key(self):
+        with pytest.raises(ValueError, match="^web_secret must be high-entropy"):
+            require_strong_secret("short", "web_secret")
+        with pytest.raises(ValueError, match="^mqtt_secret must be high-entropy"):
+            require_strong_secret("short")

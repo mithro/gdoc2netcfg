@@ -254,3 +254,55 @@ class TestDrifDiffs:
         # NB tmp_path embeds the test name, so asserting on the bare word
         # "binary" would pass without any implementation at all.
         assert "binary file, diff not shown" in output
+
+
+def test_conserver_drift_is_reported_as_its_own_component(tmp_path, capsys):
+    out = tmp_path / "out"
+    etc = tmp_path / "etc"
+    write(out / "etc" / "conserver" / "consoles" / "gdoc2netcfg.cf",
+          "default esp32-uart {}\nconsole desktop {}\n")
+    write(etc / "conserver" / "consoles" / "gdoc2netcfg.cf",
+          "default esp32-uart {}\n")
+
+    rc = cli.main(["deploy-check", "--out", str(out), "--etc", str(etc)])
+
+    assert rc == 1
+    stdout = capsys.readouterr().out
+    assert "conserver: 1 path(s) differ" in stdout
+    assert f"[changed] {etc}/conserver/consoles/gdoc2netcfg.cf" in stdout
+    assert "+console desktop {}" in stdout
+
+
+def test_conserver_is_skipped_on_a_host_without_it(tmp_path, capsys):
+    out = tmp_path / "out"
+    etc = tmp_path / "etc"
+    write(out / "etc" / "conserver" / "consoles" / "gdoc2netcfg.cf",
+          "default esp32-uart {}\n")
+    etc.mkdir()
+
+    rc = cli.main(["deploy-check", "--out", str(out), "--etc", str(etc)])
+
+    assert rc == 0
+    assert (f"skipped conserver: no {etc}/conserver/consoles/ on this host"
+            in capsys.readouterr().out)
+
+
+def test_unreadable_etc_is_exit_two_not_a_pass(tmp_path, capsys, monkeypatch):
+    """/etc/conserver/consoles is 0700: an unprivileged check cannot compare."""
+    out = tmp_path / "out"
+    etc = tmp_path / "etc"
+    etc.mkdir()
+    out.mkdir()
+
+    def denied(out, *, etc):
+        raise PermissionError(13, "Permission denied",
+                              "/etc/conserver/consoles/gdoc2netcfg.cf")
+
+    monkeypatch.setattr(cli.deploy_map, "find_drift", denied)
+
+    rc = cli.main(["deploy-check", "--out", str(out), "--etc", str(etc)])
+
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert "cannot read /etc/conserver/consoles/gdoc2netcfg.cf" in err
+    assert "NOT reporting /etc as in sync" in err

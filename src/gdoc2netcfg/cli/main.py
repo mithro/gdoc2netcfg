@@ -1147,12 +1147,21 @@ def _print_diffs(drift: list[deploy_map.Drift], limit: int) -> None:
 def _report_drift(out: Path, etc: Path, limit: int,
                   diff_lines: int = DEPLOY_CHECK_DIFF_LINES) -> int:
     """Print the generated-vs-installed comparison; 0 in sync, 1 drifted."""
-    drift = deploy_map.find_drift(out, etc=etc)
+    try:
+        drift = deploy_map.find_drift(out, etc=etc)
+    except PermissionError as exc:
+        # /etc/conserver/consoles is 0700: an unprivileged run cannot see
+        # into it.  Not being able to compare is never a pass.
+        print(f"deploy-check: cannot read {exc.filename} ({exc.strerror}) — "
+              "run as root; NOT reporting /etc as in sync", file=sys.stderr)
+        return 2
     for net in deploy_map.skipped_nets(out, etc=etc):
         print(f"  skipped {net}: no {etc}/dnsmasq.d/{net}/ on this host")
     if deploy_map.letsencrypt_skipped(out, etc=etc):
         print(f"  skipped letsencrypt: no {etc}/letsencrypt/certs-available/ "
               "on this host")
+    if deploy_map.conserver_skipped(out, etc=etc):
+        print(f"  skipped conserver: no {etc}/conserver/consoles/ on this host")
 
     if not drift:
         print(f"{etc} is in sync with the generated config.")

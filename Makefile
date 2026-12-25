@@ -166,8 +166,22 @@ deploy-syslog: $(VENV)/.stamp ## Deploy generated per-net remote syslog + logrot
 	systemctl restart rsyslog
 	$(ETCKEEPER_COMMIT) "gdoc2netcfg deploy syslog: $(GDOC2NETCFG_VERSION)" /etc/rsyslog.d /etc/logrotate.d
 
+# One generated file, /etc/conserver/consoles/gdoc2netcfg.cf: a console per
+# ESP32 serial-console adapter in the IoT sheet.  The script does nothing on a
+# host with no /etc/conserver/consoles/ (so this is safe in `deploy` at a site
+# without conserver), refuses with the exact `#include` line to add by hand
+# when the hand-written config does not include the file yet, and runs
+# `conserver -S` on the result before `systemctl reload conserver-server`,
+# putting the previous file back if that check fails.  It never edits the
+# hand-written files.  Last in `deploy`, so a missing include line cannot hold
+# up the other components.
+.PHONY: deploy-conserver
+deploy-conserver: $(VENV)/.stamp ## Generate and deploy conserver consoles for the ESP32 console adapters (run with sudo)
+	$(VENV_BIN)/gdoc2netcfg generate conserver --output-dir $(OUTPUT_DIR)
+	$(VENV_BIN)/python scripts/deploy_conserver.py --out $(OUTPUT_DIR) --version-label "$(GDOC2NETCFG_VERSION)"
+
 .PHONY: deploy
-deploy: deploy-dns deploy-nginx deploy-known-hosts deploy-letsencrypt deploy-syslog ## Run all deploy steps (run with sudo)
+deploy: deploy-dns deploy-nginx deploy-known-hosts deploy-letsencrypt deploy-syslog deploy-conserver ## Run all deploy steps (run with sudo)
 
 .PHONY: install
 install: ## Install into /opt/gdoc2netcfg

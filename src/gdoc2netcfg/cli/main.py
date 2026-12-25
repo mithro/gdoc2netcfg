@@ -861,6 +861,7 @@ def _get_generator(name: str):
         "known_hosts": ("gdoc2netcfg.generators.known_hosts", "generate_known_hosts"),
         "wifi": ("gdoc2netcfg.generators.wifi", "generate_wifi"),
         "rsyslog": ("gdoc2netcfg.generators.rsyslog", "generate_rsyslog"),
+        "conserver": ("gdoc2netcfg.generators.conserver", "generate_conserver"),
         "dnsmasq_logrotate": (
             "gdoc2netcfg.generators.dnsmasq_logrotate",
             "generate_dnsmasq_logrotate",
@@ -886,8 +887,9 @@ def _resolve_output_path(output_path: str, args: argparse.Namespace) -> Path:
 #: output_dir for generators that need no site configuration at all: without
 #: an entry here an unconfigured generator writes under a directory named
 #: after itself.  dnsmasq_logrotate is in no site toml, and deploy_map expects
-#: its file in the out/etc mirror of /etc.
-DEFAULT_OUTPUT_DIRS = {"dnsmasq_logrotate": "etc"}
+#: its file in the out/etc mirror of /etc.  conserver likewise: its one file
+#: has a fixed place under /etc, so a site needs no toml section to deploy it.
+DEFAULT_OUTPUT_DIRS = {"dnsmasq_logrotate": "etc", "conserver": "etc"}
 
 
 def _write_multi_file_output(name, file_dict, gen_config, args):

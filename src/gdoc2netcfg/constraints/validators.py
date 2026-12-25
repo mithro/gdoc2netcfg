@@ -737,6 +737,32 @@ def validate_controls(
     return result
 
 
+def validate_console_adapters(hosts: list[Host]) -> ValidationResult:
+    """Every ``Console Of`` cell must name one machine, once (ERROR).
+
+    A console adapter's row names the machine it is wired to. The conserver
+    generator and ``tasmota configure`` both act on that, so a cell naming
+    no host at this site, a machine claimed by two adapters, or two
+    machines that would share a console name is refused here, at fetch.
+    The rules live in ``derivations.console_adapters``.
+    """
+    from gdoc2netcfg.derivations.console_adapters import (
+        CONSOLE_OF_COLUMN,
+        find_console_problems,
+    )
+
+    result = ValidationResult()
+    for problem in find_console_problems(hosts):
+        result.add(ConstraintViolation(
+            severity=Severity.ERROR,
+            code=problem.code,
+            message=problem.message,
+            record_id=problem.hostname,
+            field=CONSOLE_OF_COLUMN,
+        ))
+    return result
+
+
 def validate_all(
     records: list[DeviceRecord],
     hosts: list[Host],
@@ -757,6 +783,7 @@ def validate_all(
         validate_controls(records, hosts, inventory.site),
         validate_locations(records),
         validate_sites(records, inventory.site),
+        validate_console_adapters(hosts),
     ]:
         for violation in result.violations:
             combined.add(violation)

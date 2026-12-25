@@ -68,12 +68,24 @@ class TasmotaConfig:
     LogHost/LogPort/SysLog. Empty disables syslog configuration entirely.
     `syslog_level` (0-4) is the site default; the sheet's "Syslog Level"
     column overrides it per device.
+
+    Console adapters (IoT rows with a "Console Of" cell) get two more:
+    `console_host` names the conserver host by inventory hostname; the
+    configure step resolves it to that host's IP on the adapter's VLAN and
+    pushes it as ConAllow, with ConName/ConPort/ConProtocol/ConSyslog. Empty
+    disables console configuration. `web_secret` derives each adapter's
+    Tasmota WebPassword (`sha256(secret + "web:" + <id>)`), which scan and
+    configure then present to an adapter that asks for it.
     """
 
     mqtt_secret: str = ""
     syslog_host: str = ""
     syslog_port: int = 514
     syslog_level: int = 2
+    console_host: str = ""
+    # repr=False: a config object in a traceback or debug print must not
+    # carry the secrets (mqtt_secret predates this and is left as it was).
+    web_secret: str = field(default="", repr=False)
 
 
 @dataclass
@@ -273,6 +285,16 @@ def _build_generators(data: dict) -> dict[str, GeneratorConfig]:
     return generators
 
 
+def _tasmota_string(section: dict, key: str) -> str:
+    """A [tasmota] key that must be a string; its value is never echoed."""
+    value = section.get(key, "")
+    if not isinstance(value, str):
+        raise ValueError(
+            f"[tasmota] {key} must be a string, got {type(value).__name__}"
+        )
+    return value
+
+
 def _build_tasmota(data: dict) -> TasmotaConfig:
     """Build Tasmota config from parsed TOML data."""
     section = data.get("tasmota", {})
@@ -295,6 +317,8 @@ def _build_tasmota(data: dict) -> TasmotaConfig:
         syslog_host=section.get("syslog_host", ""),
         syslog_port=syslog_port,
         syslog_level=syslog_level,
+        console_host=_tasmota_string(section, "console_host"),
+        web_secret=_tasmota_string(section, "web_secret"),
     )
 
 

@@ -50,6 +50,32 @@ class TestBuildTasmota:
         with pytest.raises(ValueError, match="syslog_level"):
             _build_tasmota({"tasmota": {"syslog_level": 2.0}})
 
+    def test_console_keys_default_to_disabled(self):
+        for data in ({}, {"tasmota": {"mqtt_secret": "x"}}):
+            cfg = _build_tasmota(data)
+            assert cfg.console_host == ""
+            assert cfg.web_secret == ""
+
+    def test_parses_console_keys(self):
+        cfg = _build_tasmota({"tasmota": {
+            "console_host": "ten64",
+            "web_secret": "fedcba9876543210fedcba9876543210",
+        }})
+        assert cfg.console_host == "ten64"
+        assert cfg.web_secret == "fedcba9876543210fedcba9876543210"
+
+    def test_web_secret_is_not_in_the_repr(self):
+        cfg = _build_tasmota({"tasmota": {
+            "web_secret": "fedcba9876543210fedcba9876543210",
+        }})
+        assert "fedcba9876543210" not in repr(cfg)
+
+    @pytest.mark.parametrize("key", ["console_host", "web_secret"])
+    def test_non_string_console_key_raises_without_echoing_it(self, key):
+        with pytest.raises(ValueError, match=rf"\[tasmota\] {key} must be a string") as exc:
+            _build_tasmota({"tasmota": {key: 1234567890}})
+        assert "1234567890" not in str(exc.value)
+
 
 class TestBuildWifi:
     def test_missing_section_gives_defaults(self):

@@ -164,7 +164,8 @@ def _fetch_adapter_status(
         (status, "") on success; (None, "") when the adapter did not
         answer at all (offline, like any other device); (None, reason)
         when it answered but could not be read (refused password, HTTP
-        error, not JSON), which the caller reports.
+        error, not JSON, or JSON that is not a Status 0 reply), which the
+        caller reports.
     """
     # Tell "offline" from "refused" first: only the latter is an error.
     probe = tasmota_request(ip, "Status 0", timeout=timeout)
@@ -173,18 +174,27 @@ def _fetch_adapter_status(
     if probe.status != AUTH_REQUIRED:
         if probe.data is None:
             return None, f"adapter at {ip} answered Status 0 badly ({probe.detail})"
-        return probe.data, ""
-    if password is None:
+        data = probe.data
+    elif password is None:
         return None, (
             f"adapter at {ip} asks for a web password, but [tasmota] "
             "web_secret is not set, so none can be derived"
         )
-    # It has just asked for the password: send it straight away.
-    session = AdapterSession(ip, password, timeout=timeout, password_set=True)
-    try:
-        return session.command("Status 0"), ""
-    except TasmotaAdapterError as exc:
-        return None, str(exc)
+    else:
+        # It has just asked for the password: send it straight away.
+        session = AdapterSession(ip, password, timeout=timeout, password_set=True)
+        try:
+            data = session.command("Status 0")
+        except TasmotaAdapterError as exc:
+            return None, str(exc)
+    if not isinstance(data.get("StatusNET"), dict):
+        # A JSON object, but with no MAC to identify anything by: reported
+        # for this adapter, not as a nameless "unidentifiable" device.
+        return None, (
+            f"adapter at {ip} answered Status 0 with JSON that is not a "
+            "Status 0 reply (it has no StatusNET section)"
+        )
+    return data, ""
 
 
 def _parse_tasmota_status(data: dict) -> dict:

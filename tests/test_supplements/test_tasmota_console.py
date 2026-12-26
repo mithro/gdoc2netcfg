@@ -175,6 +175,19 @@ class TestScan:
         assert problem.kind == "adapter_unreadable"
         assert "HTTP 503" in problem.detail
 
+    @pytest.mark.parametrize("protected", [False, True], ids=["open", "password"])
+    def test_json_that_is_no_status_reply_is_reported_for_the_adapter(
+        self, rig, monkeypatch, protected,
+    ):
+        # 200 and a JSON object, but not what Status 0 answers: something
+        # at the adapter's address that is not (or no longer) the adapter.
+        if protected:
+            rig.device.web_password = rig.web_password
+        monkeypatch.setattr(rig.device, "status0", lambda: {"Command": "Unknown"})
+        (problem,) = rig.rescan().discrepancies
+        assert (problem.kind, problem.hostname) == ("adapter_unreadable", ADAPTER)
+        assert "not a Status 0 reply" in problem.detail
+
     @staticmethod
     def _tasmota_401(ip):
         body = b'{"WARNING":"Need user=<username>&password=<password>"}'

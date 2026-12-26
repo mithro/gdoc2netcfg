@@ -618,6 +618,137 @@ class TestConfigure:
         assert rig.device.con["ConName"] == "rpi5-8gb-portable"
 
 
+class TestSyslogWhilePasswordsAreSent:
+    """Tasmota logs every command with its argument at debug level, so a
+    password must not be sent while SysLog is 3 or 4."""
+
+    @staticmethod
+    def _secrets(rig):
+        return (rig.web_password, password(MQTT_SECRET, rig.host))
+
+    def _assert_no_secret_in_syslog(self, rig):
+        for secret in self._secrets(rig):
+            assert not any(secret in line for line in rig.device.syslog)
+
+    def test_the_fake_does_leak_a_password_at_debug_level(self, rig):
+        # The exposure itself: what the other tests guard against.
+        rig.device.settings["SysLog"] = 3
+        rig.device._run("WebPassword2 fake-leaked-value")
+        assert any("fake-leaked-value" in line for line in rig.device.syslog)
+
+    @pytest.mark.parametrize("on_device, wanted", [
+        (0, 3), (2, 4), (3, 3), (4, 4), (4, 3), (3, 2), (4, 0), (0, 2),
+    ])
+    def test_no_password_reaches_syslog_whatever_the_levels(
+        self, rig, on_device, wanted,
+    ):
+        rig.device.settings["SysLog"] = on_device
+        rig.rescan()
+        rig.device.syslog.clear()
+
+        assert rig.configure(_config(syslog_level=wanted)) is True
+
+        self._assert_no_secret_in_syslog(rig)
+        assert rig.device.settings["SysLog"] == wanted
+        assert rig.device.web_password == rig.web_password
+        assert rig.device.mqtt_password == password(MQTT_SECRET, rig.host)
+
+    def test_debug_level_is_set_only_after_the_restart(self, rig):
+        assert rig.configure(_config(syslog_level=4)) is True
+        words = rig.device.commands()
+        last_restarting = len(words) - 1 - words[::-1].index("Hostname")
+        (raised,) = [i for i, (c, _a) in enumerate(rig.device.requests)
+                     if c == "SysLog 4"]
+        # Hostname, then the adapter is back (Status 0), then SysLog 4.
+        assert last_restarting < raised
+        assert "Status 0" in [c for c, _a in rig.device.requests[last_restarting:raised]]
+
+    def test_debug_level_on_the_device_is_lowered_before_any_password(self, rig):
+        rig.device.settings["SysLog"] = 4
+        rig.rescan()
+        assert rig.configure(_config(syslog_level=4)) is True
+        commands = [c for c, _a in rig.device.requests]
+        first_password = min(
+            i for i, c in enumerate(commands)
+            if c.startswith(("WebPassword2 ", "MqttPassword2 ")))
+        assert commands.index("SysLog 2") < first_password
+        self._assert_no_secret_in_syslog(rig)
+
+    def test_web_password_alone_restarts_the_adapter_before_debug_level(
+        self, rig, capsys,
+    ):
+        # Everything is as wanted (SysLog 3 included) except the web
+        # password: no setting that restarts the adapter is pushed.
+        config = _config(syslog_level=3)
+        assert rig.configure(config) is True
+        rig.device.web_password = ""
+        rig.rescan()
+        rig.device.syslog.clear()
+        restarts = rig.device.restarts
+
+        assert rig.configure(config, verbose=True) is True
+
+        words = [w for w in rig.device.commands() if w != "Status"]
+        assert words[-4:] == ["SysLog", "WebPassword2", "Restart", "SysLog"]
+        assert rig.device.restarts == restarts + 1
+        assert rig.device.settings["SysLog"] == 3
+        self._assert_no_secret_in_syslog(rig)
+        assert rig.device.web_password == rig.web_password
+
+    def test_level_that_cannot_be_lowered_means_no_password_is_sent(
+        self, rig, capsys, monkeypatch,
+    ):
+        rig.device.settings["SysLog"] = 3
+        rig.rescan()
+        real = rig.device._run
+
+        def stuck(command):
+            if command == "SysLog 2":
+                return {"SysLog": {"3": {"Active": "3"}}}
+            return real(command)
+
+        monkeypatch.setattr(rig.device, "_run", stuck)
+        assert rig.configure(_config(syslog_level=3)) is False
+        assert not any(w.endswith("Password2") for w in rig.device.commands())
+        assert "no password was sent" in capsys.readouterr().err
+
+    def test_level_that_cannot_be_read_means_no_password_is_sent(
+        self, rig, capsys, monkeypatch,
+    ):
+        real = rig.device.status0
+
+        def no_log_section():
+            status = real()
+            del status["StatusLOG"]
+            return status
+
+        monkeypatch.setattr(rig.device, "status0", no_log_section)
+        assert rig.configure(_config(syslog_level=3)) is False
+        assert not any(w.endswith("Password2") for w in rig.device.commands())
+        assert "no password was sent" in capsys.readouterr().err
+
+    def test_adapter_that_did_not_restart_keeps_the_quiet_level(
+        self, rig, capsys,
+    ):
+        rig.device.settings["SysLog"] = 3
+        rig.rescan()
+        rig.device.syslog.clear()
+        # Restarting commands are answered, but the adapter stays up.
+        rig.device._restart = lambda: None
+
+        assert rig.configure(_config(syslog_level=3)) is False
+
+        assert rig.device.settings["SysLog"] == 2
+        self._assert_no_secret_in_syslog(rig)
+        err = capsys.readouterr().err
+        assert "did not restart" in err and "SysLog is left at 2" in err
+
+    def test_default_level_needs_no_extra_syslog_command_or_restart(self, rig):
+        assert rig.configure() is True
+        assert rig.device.commands().count("SysLog") == 1
+        assert "Restart" not in rig.device.commands()
+
+
 class TestConfigureAll:
     def test_adapters_get_console_settings_and_plugs_do_not(self, rig, monkeypatch):
         plug = fx.by_hostname(rig.hosts, "au-plug-1.iot")

@@ -213,6 +213,18 @@ _RESTARTING_FIELDS = (
 # They are sent in a POST body, so they are in no URL either.
 _MASKED_FIELDS = frozenset({"MqttPassword", _WEB_PASSWORD_FIELD})
 
+# Tasmota logs every command it runs, argument included, at debug level:
+# ``CMD: Grp 0, Cmd 'WEBPASSWORD', Idx 2, Len 64, Pld -99, Data '<password>'``
+# (16.1.0, support_command.ino, CommandHandler; the …2 forms only mask the
+# ANSWER). With SysLog at 3 or 4 that line leaves the device by UDP. So a
+# password is only sent to an adapter whose SysLog level is below 3, and a
+# level of 3 or more is set again only after a restart: the syslog sender
+# reads the in-memory log buffer and filters by the level of the moment it
+# runs (support.ino, SyslogAsync), so raising the level in the same boot
+# could still send a buffered line.
+_SYSLOG_DEBUG_LEVEL = 3
+_SYSLOG_QUIET_LEVEL = 2
+
 # How long an adapter may take to come back after a restart.
 _RESTART_SETTLE_SECONDS = 5.0
 _RESTART_WAIT_SECONDS = 60.0
@@ -866,6 +878,19 @@ def _password_enforced(session: AdapterSession) -> bool:
     raise AssertionError("unreachable")
 
 
+def _status_int(reply: dict, section: str, key: str, ip: str) -> int:
+    """An integer from a ``Status 0`` reply, e.g. StatusLOG / SysLog.
+
+    Raises:
+        TasmotaAdapterError: the reply does not carry it.
+    """
+    part = reply.get(section)
+    value = part.get(key) if isinstance(part, dict) else None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TasmotaAdapterError(f"{ip}: Status 0 has no {section}.{key} number")
+    return value
+
+
 def _push_to_adapter(
     host: Host,
     session: AdapterSession,
@@ -876,6 +901,13 @@ def _push_to_adapter(
 ) -> bool:
     """Push *fields* to a console adapter, in a safe order, and verify.
 
+    0. Only when a password is among them: the adapter's SysLog level is
+       read live. The device logs a password command, password included,
+       at level 3 and above (see ``_SYSLOG_DEBUG_LEVEL``), so a level of 3
+       or 4 on the device is lowered first, to the wanted level if that is
+       below 3 and else to 2, and read back. A wanted level of 3 or 4 (the
+       one being pushed, or else the one found) is held back until step 4.
+       If the level cannot be read or lowered, no password is sent.
     1. Settings that do not restart the adapter. A console setting's
        answer must echo the value sent.
     2. The web password, as ``WebPassword2`` (answers asterisks). Then it
@@ -885,6 +917,12 @@ def _push_to_adapter(
        ``MqttPassword2``) and Hostname last, so no password is the
        setting that arrives in the last moment before the restart. Then
        the adapter is waited for and the readable ones are read back.
+    4. A SysLog level held back in step 0, now that the restart has
+       emptied the log buffer that held the password commands. If nothing
+       in step 3 restarted the adapter, ``Restart 1`` does. The restart is
+       proven by the uptime having gone down; without that proof the
+       level stays where it is and the run fails. SysLog itself restarts
+       nothing, so this last setting is not one a restart can lose.
 
     Failures are always printed, whatever *verbose* says. A password is
     never printed: not in a command, an answer or an error.
@@ -919,6 +957,65 @@ def _push_to_adapter(
             print(f"    Applied: {shown}", file=sys.stderr)
         return True
 
+    fields = dict(fields)
+    raise_syslog_to: str | None = None   # step 4's level, when held back
+    uptime_before = 0
+    syslog_now = ""
+
+    def fail() -> bool:
+        if raise_syslog_to is not None:
+            print(
+                f"  {host.hostname} ({session.ip}): SysLog is left at "
+                f"{syslog_now}, not the wanted {raise_syslog_to}: run "
+                "`tasmota scan`, then configure again",
+                file=sys.stderr,
+            )
+        return False
+
+    if any(name in _MASKED_FIELDS for name in fields):
+        try:
+            before = session.command("Status 0")
+            level = _status_int(before, "StatusLOG", "SysLog", session.ip)
+            wanted = int(fields.get("SysLog", level))
+            if wanted >= _SYSLOG_DEBUG_LEVEL:
+                uptime_before = _status_int(
+                    before, "StatusSTS", "UptimeSec", session.ip)
+        except TasmotaAdapterError as exc:
+            report_failure(
+                "passwords",
+                f"no password was sent: SysLog level not known: {exc}",
+            )
+            return False
+        if wanted >= _SYSLOG_DEBUG_LEVEL:
+            fields.pop("SysLog", None)
+        if level >= _SYSLOG_DEBUG_LEVEL:
+            # Still in fields only when it is the wanted level, below 3.
+            quiet = fields.pop("SysLog", str(_SYSLOG_QUIET_LEVEL))
+            try:
+                if not push("SysLog", quiet):
+                    raise TasmotaAdapterError("SysLog was not accepted")
+                level = _status_int(
+                    session.command("Status 0"), "StatusLOG", "SysLog",
+                    session.ip)
+                if level >= _SYSLOG_DEBUG_LEVEL:
+                    raise TasmotaAdapterError(f"SysLog is still {level}")
+            except TasmotaAdapterError as exc:
+                report_failure(
+                    "passwords",
+                    "no password was sent: the adapter would log it to "
+                    f"syslog, and its SysLog level could not be lowered: {exc}",
+                )
+                return False
+        if wanted >= _SYSLOG_DEBUG_LEVEL:
+            raise_syslog_to = str(wanted)
+            syslog_now = str(level)
+            if verbose:
+                print(
+                    f"    SysLog {wanted} is set after the passwords and a "
+                    f"restart (now {level})",
+                    file=sys.stderr,
+                )
+
     all_ok = True
     for name, value in fields.items():
         if name in _RESTARTING_FIELDS or name == _WEB_PASSWORD_FIELD:
@@ -929,20 +1026,20 @@ def _push_to_adapter(
         if console is None:
             raise AssertionError("web password drift without a console target")
         if not push(_WEB_PASSWORD_FIELD, console.web_password):
-            return False
+            return fail()
         session.password_now_set()
         try:
             enforced = _password_enforced(session)
             session.command("Status 8")
         except TasmotaAdapterError as exc:
             report_failure("WebPassword ****", f"not accepted afterwards: {exc}")
-            return False
+            return fail()
         if not enforced:
             report_failure(
                 "WebPassword ****",
                 "the adapter still answers without a password",
             )
-            return False
+            return fail()
         if verbose:
             print("    Verified: WebPassword is enforced", file=sys.stderr)
 
@@ -950,20 +1047,30 @@ def _push_to_adapter(
     for name in restarting:
         all_ok = push(name, fields[name]) and all_ok
     if not restarting:
-        return all_ok
+        if raise_syslog_to is None:
+            return all_ok
+        if verbose:
+            print("    Restarting the adapter to empty its log buffer",
+                  file=sys.stderr)
+        try:
+            session.command("Restart 1")
+        except TasmotaAdapterError as exc:
+            report_failure("Restart 1", str(exc))
+            return fail()
 
     try:
-        status = _parse_tasmota_status(_wait_for_adapter(session))
+        back = _wait_for_adapter(session)
     except TasmotaAdapterError as exc:
         report_failure("restart", f"the adapter did not come back: {exc}")
-        return False
+        return fail()
+    status = _parse_tasmota_status(back)
     try:
         still_enforced = (
             _password_enforced(session) if session.password_set else True
         )
     except TasmotaAdapterError as exc:
         report_failure("WebPassword ****", f"not checked after the restart: {exc}")
-        return False
+        return fail()
     for name in restarting:
         if name in _MASKED_FIELDS:
             continue  # cannot be read back
@@ -979,8 +1086,26 @@ def _push_to_adapter(
             "WebPassword ****", "no longer asked for after the restart",
         )
         all_ok = False
-    if verbose and all_ok:
+    if verbose and all_ok and restarting:
         print("    Verified: settings held across the restart", file=sys.stderr)
+
+    if raise_syslog_to is not None:
+        shown = f"SysLog {raise_syslog_to}"
+        try:
+            uptime = _status_int(back, "StatusSTS", "UptimeSec", session.ip)
+        except TasmotaAdapterError as exc:
+            report_failure(shown, f"restart not proven: {exc}")
+            return fail()
+        if uptime >= uptime_before:
+            report_failure(
+                shown,
+                f"the adapter did not restart (up {uptime} s, and "
+                f"{uptime_before} s before): its log buffer may still hold "
+                "a password command",
+            )
+            return fail()
+        if not push("SysLog", raise_syslog_to):
+            return fail()
     return all_ok
 
 

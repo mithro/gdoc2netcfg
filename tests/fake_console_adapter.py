@@ -21,7 +21,16 @@ console-bridge driver's command handlers):
   "ConBaud":115200,"ConSerial":"8N1","ConFlow":0,"ConResetMode":0}}``;
 * ``WebPassword2``/``MqttPassword2`` answer asterisks; the plain forms
   answer with the password (the tests assert they are never used);
-* Hostname, Topic and the Mqtt* settings restart the device.
+* Hostname, Topic and the Mqtt* settings restart the device, and so does
+  ``Restart 1``. The restart is over when the next ``Status 0`` is
+  answered: uptime starts again and the log buffer is empty;
+* every command is logged at debug level WITH its argument (Tasmota's
+  ``CMD: ... Data '<data>'`` line), a password being set included. The
+  line goes to syslog when ``SysLog`` is 3 or more. Otherwise it stays in
+  the log buffer, and here raising ``SysLog`` to 3 or more sends
+  everything still buffered: the worst case of the real device, whose
+  syslog sender filters by the level of the moment it runs. ``syslog``
+  holds every line sent.
 
 ``install(monkeypatch)`` routes ``tasmota_http``'s ``_open`` here, so the
 code under test runs unmodified down to the HTTP call.
@@ -58,6 +67,10 @@ class FakeAdapter:
         }
         self.mqtt_password = ""
         self.restarts = 0
+        self.restart_pending = False
+        self.uptime = 600
+        self.log_buffer: list[str] = []  # debug lines not sent to syslog
+        self.syslog: list[str] = []      # lines sent to syslog
         self.lose_after_restart: set[str] = set()   # settings a restart drops
         self.requests: list[tuple[str, bool]] = []  # (command, authenticated)
         self.urls: list[str] = []
@@ -114,6 +127,14 @@ class FakeAdapter:
     def _run(self, command: str) -> dict:
         word, _, arg = command.partition(" ")
         low = word.lower()
+        line = f"CMD: Grp 0, Cmd '{word.upper()}', Idx 1, Len {len(arg)}, Data '{arg}'"
+        if self.settings["SysLog"] >= 3:
+            self.syslog.append(line)
+        else:
+            self.log_buffer.append(line)
+        if low == "restart" and arg == "1":
+            self._restart()
+            return {"Restart": "Restarting"}
         if command == "Status 0":
             return self.status0()
         if low == "status":
@@ -154,6 +175,9 @@ class FakeAdapter:
                     self.settings[name] = kind(arg)
                     if low in RESTARTING:
                         self._restart()
+                    if name == "SysLog" and self.settings["SysLog"] >= 3:
+                        self.syslog += self.log_buffer
+                        self.log_buffer.clear()
                 return {name: self.settings[name]}
         return {"Command": "Unknown"}
 
@@ -174,11 +198,18 @@ class FakeAdapter:
 
     def _restart(self) -> None:
         self.restarts += 1
+        self.restart_pending = True
         for name in self.lose_after_restart:
             self.settings[name] = "lost"
 
     def status0(self) -> dict:
         s = self.settings
+        if self.restart_pending:        # back from the restart
+            self.restart_pending = False
+            self.uptime = 5
+            self.log_buffer.clear()
+        else:
+            self.uptime += 1
         return {
             "Status": {"DeviceName": s["DeviceName"],
                        "FriendlyName": [s["FriendlyName1"]],
@@ -188,7 +219,8 @@ class FakeAdapter:
             "StatusMQT": {"MqttHost": s["MqttHost"], "MqttPort": s["MqttPort"],
                           "MqttClient": "DVES_5A29", "MqttUser": s["MqttUser"]},
             "StatusFWR": {"Version": "16.1.0(uart)"},
-            "StatusSTS": {"Uptime": "0T00:10:00", "MqttCount": 1,
+            "StatusSTS": {"Uptime": "0T00:10:00", "UptimeSec": self.uptime,
+                          "MqttCount": 1,
                           "Wifi": {"SSId": "iot", "RSSI": 80, "Signal": -60}},
             "StatusLOG": {"SysLog": s["SysLog"], "LogHost": s["LogHost"],
                           "LogPort": s["LogPort"]},

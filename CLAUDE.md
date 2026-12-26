@@ -919,6 +919,15 @@ commit of that one file. Until the include line exists on a host that has
 conserver, `make deploy` fails at this last step and `deploy-check` reports
 the file as missing: both say what to add.
 
+conserver is only ever reloaded, never stopped or restarted. If the reload
+fails, the previous file is put back as well and the script exits 1: the
+installed file then differs from the generated one again, so running the
+target again does the whole install, check and reload (there is no state
+file remembering an owed reload). If the etckeeper commit fails, that is
+printed and is the exit status; the commit is attempted on every run, also
+when the file was already up to date (a no-op when nothing is uncommitted),
+so running the target again makes it.
+
 **Attach:** `console rpi5-8gb-portable` on the router; detach with
 `Ctrl-E c .`.
 
@@ -938,25 +947,79 @@ the file as missing: both say what to add.
   device is talked to exactly as before.
 - Tasmota cannot report its web password and answers 401 without it once
   set. So `scan` and `configure` ask an adapter without it first and, on
-  401, again with the derived one (HTTP Basic header, user `admin`: never in
-  a URL). An adapter that wants a password we cannot give — no `web_secret`,
-  or a password set by hand — is an error: `adapter_unreadable` in the scan,
-  a failed device in configure. The subnet sweep never offers a password.
-  Requests to adapters also carry `Referer: http://<ip>/`, which firmware
-  0.1.1 insists on.
+  401, again with the derived one, in an HTTP Basic header (user `admin`).
+  An adapter that wants a password we cannot give — no `web_secret`, or a
+  password set by hand — is an error: `adapter_unreadable` in the scan, a
+  failed device in configure. Requests to adapters also carry
+  `Referer: http://<ip>/`, which firmware 0.1.1 insists on.
+- **Where a password travels.** The password that authenticates a request
+  is only ever in that header. The two commands that SET a password
+  (`WebPassword2 <pw>`, `MqttPassword2 <pw>`) necessarily carry it as their
+  argument: they are POSTed, with `cmnd=...` as a form body, so it is in no
+  URL either (Tasmota 16.1.0 takes `/cm` by any method and its web server
+  library reads a form body into the same arguments; read from source, not
+  yet tried on a device, and `configure` fails if the adapter does not
+  acknowledge the command). Every other command is in the URL's query, as
+  for any Tasmota device. Redirects are never followed and no proxy is
+  used: a 3xx is an error.
+- **Which address.** An adapter is only ever talked to at its **sheet**
+  address. The scan identifies devices by MAC wherever they answer, so the
+  address in the cached scan is what the device reported; if that is not
+  the sheet address, `configure` fails that adapter (also under
+  `--dry-run`) and sends nothing. The subnet sweep never offers a
+  password. A Tasmota device that answers the scan with 401 anywhere else
+  — a non-sheet address, or a sheet device that is no adapter — is a
+  `password_protected` discrepancy: it cannot be read or identified.
+- An adapter that answers with an HTTP error, or with something that is
+  not a Status 0 reply, is `adapter_unreadable` too, never "offline". Only
+  no usable HTTP answer (none, one cut short, one that is not HTTP) counts
+  as offline.
+- `console_host` and `syslog_host` are resolved for **every** device before
+  the first one is touched. If one does not resolve (not in the inventory,
+  no interface on a device's VLAN, a bad `Syslog Level` cell), `configure`
+  prints why and exits 1 with nothing sent.
 - The cached scan has no console settings, so `configure` reads them from
   the adapter live (`ConConfig` on firmware that has it, else one command
   per setting). **`--dry-run` does these reads too** and still writes
   nothing; if the adapter cannot be read it fails rather than report "no
-  drift".
+  drift". `ConConfig` answers `{"ConConfig":{"ConName":…,"ConAllow":…,
+  "ConPort":…,…}}`: every setting under its command's name, an empty allow
+  list as `"none"` (the driver's `CmndConConfig`).
 - Push order for an adapter: settings that do not restart it; then
   `WebPassword2`, proven at once (a request without the password must be
-  refused, one with it accepted); then the restarting ones — `MqttPassword2`
-  first, `Hostname` last — and, when the adapter is back, a read-back of the
-  readable ones. Tasmota can lose a setting sent just before it restarts;
-  this order keeps passwords away from that moment and the read-back catches
-  the rest. The `…2` forms answer with asterisks; the plain forms answer
-  with the password, which the device then logs to syslog.
+  refused, one with it accepted; "no answer" is neither, and is asked again
+  a few times before the run fails); then the restarting ones —
+  `MqttPassword2` first, `Hostname` last — and, when the adapter is back, a
+  read-back of the readable ones. Tasmota can lose a setting sent just
+  before it restarts; this order keeps passwords away from that moment and
+  the read-back catches the rest.
+- **Passwords and the device's own log.** Tasmota logs two things about a
+  command. Its ANSWER, at level 2 (`RSL:`/`MQT: … RESULT = {…}`): the `…2`
+  forms answer with asterisks, the plain forms with the password. And the
+  COMMAND itself with its argument, at level 3 (`CMD: … Data '<data>'`),
+  whichever form is used: **`WebPassword2 <pw>` is logged in full at
+  SysLog 3 or 4**, and syslog is a UDP datagram to the router. So for an
+  adapter, `configure` reads the SysLog level live before sending a
+  password; a level of 3 or 4 is first lowered (to the wanted level if that
+  is below 3, else to 2) and read back, and if it cannot be read or lowered
+  no password is sent. A wanted level of 3 or 4 is set only after the
+  passwords **and after a restart**, because the syslog sender filters the
+  in-memory log buffer by the level of the moment it runs, so raising the
+  level in the same boot could still send a buffered line. The restart is
+  the one `MqttPassword2`/`Hostname` cause anyway, or an explicit
+  `Restart 1` when only the web password was pushed, and it is proven by
+  the uptime having gone down; otherwise SysLog stays low, the run fails
+  and says so. Only SysLog is handled: `WebLog`, `MqttLog` and `SerialLog`
+  at 3 or more show the same line on the web console, the broker and the
+  serial port, and nothing here sets or checks them.
+- **Not so for every other Tasmota device** (unchanged, and a known
+  exposure): `configure` sends them the plain `MqttPassword <pw>` in the
+  URL, the device answers with the password, and that answer is logged at
+  level 2 — the default `syslog_level` — so it reaches
+  `/var/log/iot/<device>.log` on the router whenever the MQTT password is
+  pushed (and the broker's `stat/<topic>/RESULT`, if the device is
+  connected at that moment); at SysLog 3 or 4 the command line carries it
+  as well.
 
 `sudo .venv/bin/gdoc2netcfg tasmota show-web-password <adapter>...` prints
 `<hostname> admin <password>` for a human logging in to an adapter's web

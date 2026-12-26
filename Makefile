@@ -172,9 +172,10 @@ deploy-syslog: $(VENV)/.stamp ## Deploy generated per-net remote syslog + logrot
 # without conserver), refuses with the exact `#include` line to add by hand
 # when the hand-written config does not include the file yet, and runs
 # `conserver -S` on the result before `systemctl reload conserver-server`,
-# putting the previous file back if that check fails.  It never edits the
-# hand-written files.  Last in `deploy`, so a missing include line cannot hold
-# up the other components.
+# putting the previous file back if that check or the reload fails (so running
+# the target again retries all of it).  It never edits the hand-written files
+# and never stops or restarts conserver.  Last in `deploy`, so a missing
+# include line cannot hold up the other components.
 .PHONY: deploy-conserver
 deploy-conserver: $(VENV)/.stamp ## Generate and deploy conserver consoles for the ESP32 console adapters (run with sudo)
 	$(VENV_BIN)/gdoc2netcfg generate conserver --output-dir $(OUTPUT_DIR)

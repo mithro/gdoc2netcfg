@@ -1,5 +1,7 @@
 """Tests for the authenticated Tasmota HTTP layer (console adapters)."""
 
+import http.server
+import threading
 import urllib.error
 
 import pytest
@@ -39,7 +41,7 @@ class TestRequest:
             return real(request, timeout)
 
         monkeypatch.setattr(
-            "gdoc2netcfg.supplements.tasmota_http.urllib.request.urlopen", spy)
+            "gdoc2netcfg.supplements.tasmota_http._open", spy)
         tasmota_request(IP, "ConPort")
         tasmota_request(IP, "ConPort", web_password=PASSWORD)
         assert seen == [f"http://{IP}/", f"http://{IP}/"]
@@ -76,7 +78,7 @@ class TestRequest:
             raise urllib.error.HTTPError(request.full_url, 500, "x", None, None)
 
         monkeypatch.setattr(
-            "gdoc2netcfg.supplements.tasmota_http.urllib.request.urlopen", boom)
+            "gdoc2netcfg.supplements.tasmota_http._open", boom)
         reply = tasmota_request(IP, "ConPort")
         assert (reply.status, reply.detail) == (UNREACHABLE, "HTTP 500")
 
@@ -85,7 +87,7 @@ class TestRequest:
         import io
 
         monkeypatch.setattr(
-            "gdoc2netcfg.supplements.tasmota_http.urllib.request.urlopen",
+            "gdoc2netcfg.supplements.tasmota_http._open",
             lambda request, timeout=None: io.BytesIO(body))
         assert tasmota_request(IP, "ConPort").status == INVALID
 
@@ -94,9 +96,73 @@ class TestRequest:
 
         body = b'{"WARNING":"Need user=<username>&password=<password>"}'
         monkeypatch.setattr(
-            "gdoc2netcfg.supplements.tasmota_http.urllib.request.urlopen",
+            "gdoc2netcfg.supplements.tasmota_http._open",
             lambda request, timeout=None: io.BytesIO(body))
         assert tasmota_request(IP, "ConPort").status == AUTH_REQUIRED
+
+
+class _Device(http.server.BaseHTTPRequestHandler):
+    """A real HTTP server on loopback, for what a replaced opener hides."""
+
+    def do_GET(self):
+        self.server.seen.append((self.command, self.path, dict(self.headers)))
+        self.server.answer(self)
+
+    def log_message(self, *args):
+        pass
+
+
+@pytest.fixture
+def device():
+    """(address, server): a loopback HTTP server; set server.answer."""
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Device)
+    server.seen = []
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield f"127.0.0.1:{server.server_address[1]}", server
+    server.shutdown()
+    server.server_close()
+    thread.join()
+
+
+def _json(handler, body=b"{}", status=200):
+    handler.send_response(status)
+    handler.send_header("Content-Type", "application/json")
+    handler.send_header("Content-Length", str(len(body)))
+    handler.end_headers()
+    handler.wfile.write(body)
+
+
+class TestOverRealHttp:
+    def test_plain_answer(self, device):
+        address, server = device
+        server.answer = lambda h: _json(h, b'{"ConPort":4001}')
+        reply = tasmota_request(address, "ConPort", web_password=PASSWORD)
+        assert (reply.status, reply.data) == (OK, {"ConPort": 4001})
+        (_method, path, headers), = server.seen
+        assert path == "/cm?cmnd=ConPort"
+        assert headers["Referer"] == f"http://{address}/"
+
+    @pytest.mark.parametrize("code", [301, 302, 303, 307, 308])
+    def test_a_redirect_is_an_error_and_is_not_followed(self, device, code):
+        address, server = device
+
+        def answer(handler):
+            if handler.path.startswith("/cm"):
+                handler.send_response(code)
+                handler.send_header("Location", f"http://{address}/elsewhere")
+                handler.send_header("Content-Length", "0")
+                handler.end_headers()
+            else:
+                _json(handler)
+
+        server.answer = answer
+        reply = tasmota_request(address, "ConPort", web_password=PASSWORD)
+        assert reply.status != OK
+        assert reply.detail == f"HTTP {code}"
+        # The Authorization header and the command went to the device
+        # asked, and nowhere else.
+        assert [path for _m, path, _h in server.seen] == ["/cm?cmnd=ConPort"]
 
 
 class TestAdapterSession:

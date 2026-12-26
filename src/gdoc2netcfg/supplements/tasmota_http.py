@@ -71,6 +71,32 @@ class TasmotaAuthError(TasmotaAdapterError):
     """
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse every redirect.
+
+    urllib would follow one and send the ``Authorization`` header and the
+    command (which may be setting a password) to wherever it points. A
+    Tasmota ``/cm`` never redirects, so a redirect means something else
+    holds the address: with no new request to make, urllib raises the 3xx
+    as an ``HTTPError``.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+# No redirects, and no proxy from the environment either: a request goes to
+# the address it names or nowhere.
+_OPENER = urllib.request.build_opener(
+    _NoRedirect, urllib.request.ProxyHandler({}),
+)
+
+
+def _open(request: urllib.request.Request, timeout: float):
+    """The one place a request leaves from (tests replace it)."""
+    return _OPENER.open(request, timeout=timeout)
+
+
 def _is_legacy_auth_warning(data: dict) -> bool:
     """Firmware before the 401 answered 200 with only a WARNING asking for
     ``user=<username>&password=<password>``."""
@@ -108,7 +134,7 @@ def tasmota_request(
         ).decode("ascii")
         request.add_header("Authorization", f"Basic {token}")
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with _open(request, timeout) as response:
             body = response.read()
     except urllib.error.HTTPError as exc:
         if exc.code == 401:

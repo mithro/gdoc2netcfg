@@ -19,7 +19,7 @@ console-bridge driver's command handlers):
   answer with the password (the tests assert they are never used);
 * Hostname, Topic and the Mqtt* settings restart the device.
 
-``install(monkeypatch)`` routes ``tasmota_http``'s ``urlopen`` here, so the
+``install(monkeypatch)`` routes ``tasmota_http``'s ``_open`` here, so the
 code under test runs unmodified down to the HTTP call.
 """
 
@@ -62,9 +62,7 @@ class FakeAdapter:
 
     def install(self, monkeypatch):
         monkeypatch.setattr(
-            "gdoc2netcfg.supplements.tasmota_http.urllib.request.urlopen",
-            self.urlopen,
-        )
+            "gdoc2netcfg.supplements.tasmota_http._open", self.urlopen)
         return self
 
     def urlopen(self, request, timeout=None):

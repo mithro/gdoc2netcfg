@@ -20,6 +20,7 @@ uv run gdoc2netcfg generate topology          # Generate Graphviz DOT topology d
 uv run gdoc2netcfg generate known_hosts        # Generate SSH known_hosts file
 uv run gdoc2netcfg generate rsyslog            # Generate per-net remote syslog + logrotate config
 uv run gdoc2netcfg generate dnsmasq_logrotate  # Generate /etc/logrotate.d/dnsmasq (out/etc mirror; no toml section needed)
+uv run gdoc2netcfg generate conserver          # Generate conserver consoles for ESP32 console adapters (out/etc mirror; no toml section needed)
 uv run gdoc2netcfg validate             # Run constraint validation
 uv run gdoc2netcfg info                 # Show pipeline configuration
 uv run gdoc2netcfg reachability         # Ping all hosts and report up/down
@@ -43,6 +44,7 @@ uv run gdoc2netcfg tasmota scan --force    # Scan IoT VLAN for Tasmota devices
 uv run gdoc2netcfg tasmota show            # Show cached Tasmota device data
 uv run gdoc2netcfg tasmota configure --dry-run --all  # Preview config changes
 uv run gdoc2netcfg tasmota configure <host>      # Push config to a specific device
+uv run gdoc2netcfg tasmota show-web-password <adapter>...  # Print console adapters' derived web passwords (root; --all required for every adapter)
 uv run gdoc2netcfg tasmota ha-status       # Check Home Assistant integration
 uv run gdoc2netcfg tasmota register-broker --dry-run  # Preview Tasmota broker login changes
 uv run gdoc2netcfg wifi register-broker --dry-run     # Preview WiFi-device broker login changes
@@ -555,9 +557,13 @@ against the CWD, not against the config file, so always run from
 `/opt/gdoc2netcfg` (which is what the cron line's `uv --directory` does).
 
 `gdoc2netcfg/deploy_map.py` holds the generated-to-installed path mapping for
-all five components (dns, nginx, known_hosts, syslog, letsencrypt) and is
-imported by both `scripts/deploy_dns.py` and the check, so a deploy and the
-check cannot disagree about where a file belongs. Four asymmetries it encodes:
+all six components (dns, nginx, known_hosts, syslog, letsencrypt, conserver)
+and is imported by `scripts/deploy_dns.py`, `scripts/deploy_conserver.py` and
+the check, so a deploy and the check cannot disagree about where a file
+belongs. A host with no `/etc/conserver/consoles/` skips conserver, like a
+host with no `certs-available/` skips letsencrypt. That directory is `0700`
+on welland, so the check must run as root there (cron does); an unprivileged
+run exits 2. Four more asymmetries it encodes:
 a net with no `/etc/dnsmasq.d/<net>/` is *skipped*, not stale; nginx's
 `status.txt` is created by the deploy and never generated; a pdns zone file
 that was never generated is left in place on purpose (hand `extra_zones`) and
@@ -565,7 +571,7 @@ is not drift; a host with no `/etc/letsencrypt/certs-available/` (monarto,
 which uses certbot directly) is skipped the same way a net is.
 
 `deploy_map.DEPLOY_GENERATORS` is **not** the Makefile's list — it also carries
-`rsyslog` and `letsencrypt`, whose own deploy targets generate them (every
+`rsyslog`, `letsencrypt` and `conserver`, whose own deploy targets generate them (every
 other entry must be in the Makefile's `DEPLOY_GENERATORS`; a test enforces
 it). The check
 passes those names to `generate` explicitly, which is load-bearing: a site's
@@ -831,6 +837,132 @@ The per-net logrotate globs
 gale pucks still stream netconsole to wisp:6666 (`gwifi-netconsole.service`);
 re-pointing them at a ten64 leg and retiring the wisp receiver is a
 documented follow-up (gwifi-openwrt image + live push).
+
+### Serial consoles (ESP32 console adapters)
+
+An ESP32-C3 running Tasmota with a console-bridge driver
+(`mithro/esp32-to-uart`) is wired to a machine's serial port. It serves that
+console on TCP 4001 (telnet protocol) to the addresses in its `ConAllow`
+setting, and sends each console line by syslog. **One IoT-sheet row per
+adapter** gives it everything:
+
+| What | From |
+|------|------|
+| DHCP + DNS | the row itself, like any IoT device |
+| conserver console named after the wired machine | the `conserver` generator |
+| `/var/log/iot/<adapter>.iot.log` with the adapter's own log **and** the console lines | the `rsyslog` generator, unchanged (files are named by sending IP) |
+| Tasmota settings, console settings and a web password | `tasmota configure` |
+
+**Sheet column `Console Of`** (IoT sheet, optional): non-empty marks the row
+as a console adapter and names the machine it is wired to, by hostname or
+machine name. Example row for an adapter on `rpi5-8gb-portable`:
+
+| Machine | MAC Address | IP | Site | Console Of |
+|---|---|---|---|---|
+| `rpi5-8gb-portable-console` | `aa:bb:cc:dd:ee:ff` | `10.X.90.41` | `roam` | `rpi5-8gb-portable` |
+
+The console is named after the wired host's machine name
+(`rpi5-8gb-portable`). Rules, all ERRORs at fetch
+(`validate_console_adapters`, rules in `derivations/console_adapters.py`):
+the machine must be a host **at this site** (`console_of_unresolved`; a
+machine name shared by several hosts must be written as a hostname); one
+machine has one adapter (`console_of_duplicate`); two machines may not share
+a console name (`console_name_collision`); an adapter cannot name itself
+(`console_of_self`); the column only works on the IoT sheet
+(`console_of_wrong_sheet`, because only IoT hosts are scanned and
+configured); and the name must fit the firmware's `ConName` — letters,
+digits, dot, dash, at most 32 characters (`console_name_invalid`).
+
+**Sites.** Site filtering happens before any of this
+(`derivations/ip_remap.py`): a `welland` or `monarto` row exists only at that
+site, and a `roam` (or blank) row exists at both, its `10.X.` address resolved
+to the site's octet. So a roaming adapter gets a console, a DHCP binding and
+its settings at whichever site it is plugged in, on that site's addresses —
+and the machine it names must exist at both sites, or the other site's fetch
+fails. `ConAllow` and `LogHost` hold one site's router address at a time:
+after moving an adapter, run `tasmota scan` then `tasmota configure` there.
+
+**Generator `conserver`** → one file, deploy-relative
+`etc/conserver/consoles/gdoc2netcfg.cf`: a `default esp32-uart` block
+(`type host; port 4001; protocol telnet; options reinitoncc,autoreinit;
+logfile /var/log/conserver/&.log; timestamp 1lab;` plus `master localhost`
+and `rw *`) and one `console <machine> { include esp32-uart; host <adapter
+IPv4>; }` per adapter, sorted. `host` is an IPv4 literal: a console must
+work when DNS does not. With no adapters the file still has the header and
+the default block. No toml section is needed
+(`cli.main.DEFAULT_OUTPUT_DIRS`), and it need not be in `enabled`.
+
+The default block carries `master`, `logfile` and `rw` itself, because
+conserver applies `default *` and `include` *while parsing*: the generated
+file is included from `consoles/all.cf`, which `conserver.cf` includes
+*above* its own `default *`, so that block does not reach these consoles
+(without `master` the syntax check fails: verified with `conserver -S`,
+8.3.0). Logs land in `/var/log/conserver/<machine>.log`, which the existing
+`/etc/logrotate.d/conserver-server` glob already rotates.
+
+**One-time step, by hand** (everything else under `/etc/conserver` is
+hand-written and no tool here edits it): add this line, starting in column
+0, to `/etc/conserver/consoles/all.cf`:
+
+```
+#include /etc/conserver/consoles/gdoc2netcfg.cf
+```
+
+**Deploy:** `sudo make deploy-conserver` (also the last step of `sudo make
+deploy`). It generates, then `scripts/deploy_conserver.py`: does nothing on
+a host with no `/etc/conserver/consoles/`; **refuses, printing that line**,
+when conserver's config does not include the file yet; otherwise installs
+the file, runs `conserver -S -C /etc/conserver/conserver.cf` (conserver's
+own syntax check of the whole config) and puts the previous file back if it
+fails; then `systemctl reload conserver-server` and a path-scoped etckeeper
+commit of that one file. Until the include line exists on a host that has
+conserver, `make deploy` fails at this last step and `deploy-check` reports
+the file as missing: both say what to add.
+
+**Attach:** `console rpi5-8gb-portable` on the router; detach with
+`Ctrl-E c .`.
+
+**Device side** (`tasmota configure`, `[tasmota]` keys):
+
+- `console_host` names the machine running conserver, by sheet hostname. It
+  runs on the router, so the adapter sees the connection from the router's
+  address on the adapter's own VLAN: that address is resolved from inventory
+  (the same code as `syslog_host`, never DNS) and pushed as `ConAllow`, with
+  `ConName` = the console name, `ConPort 4001`, `ConProtocol 1`,
+  `ConSyslog 1`. Empty disables console configuration. `ConAllow` is set to
+  that one address: addresses added by hand are replaced.
+- `web_secret` derives each adapter's `WebPassword`
+  (`sha256(secret + "web:" + <id>)`, the `mqtt_credentials` core with a
+  label, so it never equals an MQTT password). Required once `console_host`
+  is set. **Only console adapters get a web password**; every other Tasmota
+  device is talked to exactly as before.
+- Tasmota cannot report its web password and answers 401 without it once
+  set. So `scan` and `configure` ask an adapter without it first and, on
+  401, again with the derived one (HTTP Basic header, user `admin`: never in
+  a URL). An adapter that wants a password we cannot give — no `web_secret`,
+  or a password set by hand — is an error: `adapter_unreadable` in the scan,
+  a failed device in configure. The subnet sweep never offers a password.
+  Requests to adapters also carry `Referer: http://<ip>/`, which firmware
+  0.1.1 insists on.
+- The cached scan has no console settings, so `configure` reads them from
+  the adapter live (`ConConfig` on firmware that has it, else one command
+  per setting). **`--dry-run` does these reads too** and still writes
+  nothing; if the adapter cannot be read it fails rather than report "no
+  drift".
+- Push order for an adapter: settings that do not restart it; then
+  `WebPassword2`, proven at once (a request without the password must be
+  refused, one with it accepted); then the restarting ones — `MqttPassword2`
+  first, `Hostname` last — and, when the adapter is back, a read-back of the
+  readable ones. Tasmota can lose a setting sent just before it restarts;
+  this order keeps passwords away from that moment and the read-back catches
+  the rest. The `…2` forms answer with asterisks; the plain forms answer
+  with the password, which the device then logs to syslog.
+
+`sudo .venv/bin/gdoc2netcfg tasmota show-web-password <adapter>...` prints
+`<hostname> admin <password>` for a human logging in to an adapter's web
+page (`--json` available). Same rules as `wifi show-login`: explicit names
+or `--all`, a bare invocation is refused, and it reads the secret from the
+`0600` toml, so it runs as root. Hosts that are not adapters are refused.
 
 ### Let's Encrypt
 

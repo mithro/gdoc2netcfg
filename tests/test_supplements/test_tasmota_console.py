@@ -247,7 +247,12 @@ class TestScan:
         assert [(d.kind, d.ip, d.hostname) for d in result.discrepancies] == [
             ("password_protected", "10.1.90.77", ""),
         ]
-        assert "cannot be identified" in result.discrepancies[0].detail
+        detail = result.discrepancies[0].detail
+        assert "cannot be identified" in detail
+        # No claim that a misplaced adapter looks like this: with the
+        # Referer check of firmware 0.1.1 it does not answer the sweep.
+        assert "looks like this" not in detail
+        assert "SetOption128" in detail
 
     def test_sheet_device_that_wants_a_password_is_reported_not_offline(
         self, rig, monkeypatch,

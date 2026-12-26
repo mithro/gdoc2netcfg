@@ -970,6 +970,12 @@ so running the target again makes it.
   password. A Tasmota device that answers the scan with 401 anywhere else
   — a non-sheet address, or a sheet device that is no adapter — is a
   `password_protected` discrepancy: it cannot be read or identified.
+  **An adapter that is not at its sheet address is invisible to the
+  sweep**, with or without a password: the sweep sends no `Referer`, and
+  firmware 0.1.1 leaves such a request unanswered (no 401 either), so
+  the sweep reports neither `ip_mismatch` nor `password_protected` for
+  it and only its sheet address going quiet shows it. It would answer
+  the sweep only with the Referer check switched off (`SetOption128 1`).
 - An adapter that answers with an HTTP error, or with something that is
   not a Status 0 reply, is `adapter_unreadable` too, never "offline". Only
   no usable HTTP answer (none, one cut short, one that is not HTTP) counts

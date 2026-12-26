@@ -52,7 +52,10 @@ class TasmotaDiscrepancy:
     error or with something that is not a Status 0 reply),
     "password_protected" (a Tasmota device that is no console adapter at
     its sheet address answered 401: it has a web password, so it cannot be
-    read or even identified, and the scan offers it none).
+    read or even identified, and the scan offers it none). A console
+    adapter with firmware 0.1.1 that is NOT at its sheet address is not
+    among these: the sweep sends no Referer, and that firmware leaves such
+    a request unanswered, 401 included, so the sweep does not see it.
     """
 
     kind: str
@@ -330,7 +333,10 @@ def scan_tasmota(
     stays unauthenticated: a derived password is not offered to whatever
     device happens to hold an address.  A Tasmota device that answers the
     sweep, or the plain probe of a sheet address, with 401 is a
-    ``password_protected`` discrepancy.
+    ``password_protected`` discrepancy.  The sweep also sends no Referer,
+    so an adapter whose firmware checks it (0.1.1 does) gives the sweep no
+    answer, with or without a password: away from its sheet address it is
+    not seen at all, and only its sheet address going quiet shows it.
 
     Returns a TasmotaScanResult(data, discrepancies).  The caller persists
     ``data`` and tombstones whatever is absent from it.
@@ -433,9 +439,10 @@ def scan_tasmota(
                 "console adapters are given one, so it cannot be read"
                 if hostname else
                 f"a Tasmota device at {ip}, which is no sheet address, "
-                "asks for a web password, so it cannot be identified (a "
-                "console adapter that is not at its sheet address looks "
-                "like this)"
+                "asks for a web password, so it cannot be identified (not "
+                "a console adapter with firmware 0.1.1 off its sheet "
+                "address: that gives the sweep no answer at all, unless "
+                "its Referer check was switched off with SetOption128 1)"
             ),
         ))
 

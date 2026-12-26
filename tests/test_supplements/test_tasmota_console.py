@@ -240,22 +240,34 @@ class TestReadConsoleSettings:
         with pytest.raises(TasmotaAdapterError, match="console-bridge firmware"):
             read_console_settings(AdapterSession(rig.device.ip))
 
+    # What CmndConConfig prints (firmware driver, main branch).
+    REAL = {"ConConfig": {
+        "ConName": "desktop", "ConAllow": "10.1.90.1", "ConPort": 4001,
+        "ConProtocol": 1, "ConWrite": 1, "ConReplay": 0, "ConSyslog": 0,
+        "ConBaud": 115200, "ConSerial": "8N1", "ConFlow": 0, "ConResetMode": 0,
+    }}
+
     @pytest.mark.parametrize("reply", [
         {"Command": "Unknown"},
         {"ConConfig": "Error"},
-        {"ConConfig": {"Port": 4001}},                      # incomplete
-        {"ConConfig": {"Port": 4001, "Allow": None, "Protocol": 1,
-                       "Syslog": 1, "Name": "x"}},          # odd type
+        {"ConConfig": {"ConPort": 4001}},                   # incomplete
+        {"ConConfig": dict(REAL["ConConfig"], ConAllow=None)},   # odd type
+        {"ConConfig": dict(REAL["ConConfig"], ConAllow="")},     # never sent
+        # The shape guessed before the command existed: not what it sends.
+        {"ConConfig": {"Port": 4001, "Allow": "10.1.90.1", "Protocol": 1,
+                       "Syslog": 1, "Name": "x"}},
     ])
     def test_conconfig_reply_not_understood_falls_back(self, reply):
         assert parse_conconfig(reply) is None
 
-    def test_conconfig_with_prefixed_keys(self):
-        assert parse_conconfig({"ConConfig": {
-            "ConPort": 4001, "ConAllow": "10.1.90.1", "ConProtocol": 1,
-            "ConSyslog": 0, "ConName": "desktop",
-        }}) == {"ConName": "desktop", "ConAllow": "10.1.90.1", "ConPort": "4001",
-                "ConProtocol": "1", "ConSyslog": "0"}
+    def test_conconfig_in_the_firmwares_shape(self):
+        assert parse_conconfig(self.REAL) == {
+            "ConName": "desktop", "ConAllow": "10.1.90.1", "ConPort": "4001",
+            "ConProtocol": "1", "ConSyslog": "0"}
+
+    def test_conconfig_reports_an_empty_allow_list_as_none(self):
+        reply = {"ConConfig": dict(self.REAL["ConConfig"], ConAllow="none")}
+        assert parse_conconfig(reply)["ConAllow"] == "none"
 
     def test_drift_lists_only_what_differs(self):
         target = ConsoleTarget("desktop", "10.1.90.1", "fake")

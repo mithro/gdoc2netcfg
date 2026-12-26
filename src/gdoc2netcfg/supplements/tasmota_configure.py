@@ -303,14 +303,21 @@ def console_desired_config(console: ConsoleTarget) -> dict[str, str]:
 def parse_conconfig(reply: dict) -> dict[str, str] | None:
     """Console settings from a ``ConConfig`` reply, or None if unusable.
 
-    UNVERIFIED FORMAT. ``ConConfig`` is announced for adapter firmware
-    0.1.2 and was not in the firmware repository when this was written.
-    The shape assumed here follows the settings object the 0.1.1 driver
-    saves: ``{"ConConfig":{"Port":4001,"Allow":"...","Protocol":1,
-    "Syslog":1,"Name":"..."}}``, with or without a ``Con`` prefix on the
-    inner keys. Anything else returns None and the caller reads each
-    setting with its own command, whose reply format is known. Correct
-    this one function when the real format is.
+    The format is the one ``CmndConConfig`` prints in the adapter firmware
+    (``mithro/esp32-to-uart``, ``firmware/driver/
+    xdrv_41_0_console_bridge.ino``, read on its main branch at 9d11f8c):
+    every setting under the name of its own command, the allow list as
+    ``"none"`` when it is empty::
+
+        {"ConConfig":{"ConName":"desktop","ConAllow":"10.1.90.1",
+         "ConPort":4001,"ConProtocol":1,"ConWrite":1,"ConReplay":0,
+         "ConSyslog":1,"ConBaud":115200,"ConSerial":"8N1","ConFlow":0,
+         "ConResetMode":0}}
+
+    Only the settings this project manages (``_CONSOLE_FIELDS``) are
+    returned. Firmware without the command answers ``{"Command":
+    "Unknown"}``; that, and any reply that is not this shape, returns None
+    and the caller reads each setting with its own command instead.
     """
     inner = None
     for key, value in reply.items():
@@ -318,31 +325,23 @@ def parse_conconfig(reply: dict) -> dict[str, str] | None:
             inner = value
     if not isinstance(inner, dict):
         return None
-    by_key = {str(k).lower(): v for k, v in inner.items()}
     settings: dict[str, str] = {}
     for command in _CONSOLE_FIELDS:
-        short = command[len("Con"):].lower()
-        if command.lower() in by_key:
-            value = by_key[command.lower()]
-        elif short in by_key:
-            value = by_key[short]
-        else:
-            return None
+        value = inner.get(command)
         if isinstance(value, bool) or not isinstance(value, (str, int)):
             return None
         settings[command] = str(value)
-    # The per-setting commands report an empty allow list as "none".
-    if settings["ConAllow"] == "":
-        settings["ConAllow"] = "none"
+    if not settings["ConAllow"]:
+        return None  # the firmware writes "none", never an empty string
     return settings
 
 
 def read_console_settings(session: AdapterSession) -> dict[str, str]:
     """Read an adapter's current console settings, live.
 
-    The cached Status 0 scan does not carry them. ``ConConfig`` (firmware
-    0.1.2) returns them in one answer; when it is absent or its reply is
-    not understood, each setting is read with its own command.
+    The cached Status 0 scan does not carry them. ``ConConfig`` returns
+    them in one answer; on firmware without it, or when its reply
+    is not understood, each setting is read with its own command.
 
     Raises:
         TasmotaAdapterError: the adapter cannot be reached or

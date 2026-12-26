@@ -10,6 +10,11 @@ console-bridge driver's command handlers):
 * ``ConName``/``ConAllow``/``ConPort``/``ConProtocol``/``ConSyslog`` answer
   ``{"<Command>": value}`` (number or string), ``ConAllow`` reporting an
   empty list as ``"none"``;
+* ``ConConfig`` (firmware with ``CmndConConfig``) answers every console
+  setting under the name of its command, ``ConAllow`` again as ``"none"``
+  when empty: ``{"ConConfig":{"ConName":"...","ConAllow":"none",
+  "ConPort":4001,"ConProtocol":1,"ConWrite":1,"ConReplay":0,"ConSyslog":1,
+  "ConBaud":115200,"ConSerial":"8N1","ConFlow":0,"ConResetMode":0}}``;
 * ``WebPassword2``/``MqttPassword2`` answer asterisks; the plain forms
   answer with the password (the tests assert they are never used);
 * Hostname, Topic and the Mqtt* settings restart the device.
@@ -35,7 +40,7 @@ class FakeAdapter:
         self.ip = ip
         self.mac = mac
         self.web_password = web_password
-        self.conconfig = conconfig      # firmware 0.1.2's ConConfig command
+        self.conconfig = conconfig      # firmware that has the ConConfig command
         self.firmware = firmware        # False: stock Tasmota, no Con* commands
         self.online = True
         self.con = {"ConName": "tasmota-5A29", "ConAllow": "", "ConPort": 4001,
@@ -115,9 +120,14 @@ class FakeAdapter:
             return {"MqttPassword": "****" if masked else self.mqtt_password}
         if low == "conconfig" and self.conconfig and self.firmware:
             return {"ConConfig": {
-                "Port": self.con["ConPort"], "Allow": self.con["ConAllow"],
-                "Protocol": self.con["ConProtocol"],
-                "Syslog": self.con["ConSyslog"], "Name": self.con["ConName"],
+                "ConName": self.con["ConName"],
+                "ConAllow": self.con["ConAllow"] or "none",
+                "ConPort": self.con["ConPort"],
+                "ConProtocol": self.con["ConProtocol"],
+                "ConWrite": 1, "ConReplay": 0,
+                "ConSyslog": self.con["ConSyslog"],
+                "ConBaud": 115200, "ConSerial": "8N1", "ConFlow": 0,
+                "ConResetMode": 0,
             }}
         for name in self.con:
             if low == name.lower() and self.firmware:

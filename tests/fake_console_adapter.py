@@ -1,0 +1,170 @@
+"""An in-process stand-in for a console adapter's ``/cm`` HTTP endpoint.
+
+Behaves the way the firmware sources say the real one does (Tasmota
+16.1.0 ``HandleHttpCommand`` / ``HttpCheckPriviledgedAccess`` and the
+console-bridge driver's command handlers):
+
+* a request whose Referer is not ``http://<ip>/`` is dropped;
+* once a WebPassword is set, a request without matching HTTP Basic
+  credentials for user ``admin`` gets 401;
+* ``ConName``/``ConAllow``/``ConPort``/``ConProtocol``/``ConSyslog`` answer
+  ``{"<Command>": value}`` (number or string), ``ConAllow`` reporting an
+  empty list as ``"none"``;
+* ``WebPassword2``/``MqttPassword2`` answer asterisks; the plain forms
+  answer with the password (the tests assert they are never used);
+* Hostname, Topic and the Mqtt* settings restart the device.
+
+``install(monkeypatch)`` routes ``tasmota_http``'s ``urlopen`` here, so the
+code under test runs unmodified down to the HTTP call.
+"""
+
+from __future__ import annotations
+
+import base64
+import io
+import json
+import urllib.error
+import urllib.parse
+
+RESTARTING = {"hostname", "topic", "mqtthost", "mqttport", "mqttuser", "mqttpassword"}
+
+
+class FakeAdapter:
+    def __init__(self, ip="10.1.90.41", mac="02:00:00:00:5A:29", *,
+                 web_password="", conconfig=False, firmware=True):
+        self.ip = ip
+        self.mac = mac
+        self.web_password = web_password
+        self.conconfig = conconfig      # firmware 0.1.2's ConConfig command
+        self.firmware = firmware        # False: stock Tasmota, no Con* commands
+        self.online = True
+        self.con = {"ConName": "tasmota-5A29", "ConAllow": "", "ConPort": 4001,
+                    "ConProtocol": 1, "ConSyslog": 1}
+        self.settings = {
+            "DeviceName": "Tasmota", "FriendlyName1": "Tasmota",
+            "Hostname": "tasmota-5A29", "Topic": "tasmota_5A29",
+            "MqttHost": "", "MqttPort": 1883, "MqttUser": "DVES_USER",
+            "SysLog": 0, "LogHost": "", "LogPort": 514,
+        }
+        self.mqtt_password = ""
+        self.restarts = 0
+        self.lose_after_restart: set[str] = set()   # settings a restart drops
+        self.requests: list[tuple[str, bool]] = []  # (command, authenticated)
+        self.urls: list[str] = []
+        self.plain_password_commands: list[str] = []
+
+    # -- wiring -----------------------------------------------------------
+
+    def install(self, monkeypatch):
+        monkeypatch.setattr(
+            "gdoc2netcfg.supplements.tasmota_http.urllib.request.urlopen",
+            self.urlopen,
+        )
+        return self
+
+    def urlopen(self, request, timeout=None):
+        url = request.full_url
+        self.urls.append(url)
+        parsed = urllib.parse.urlsplit(url)
+        if not self.online or parsed.hostname != self.ip:
+            raise urllib.error.URLError("no route to host")
+        if request.get_header("Referer") != f"http://{self.ip}/":
+            raise urllib.error.URLError("connection reset")  # referer denied
+        authenticated = self._authenticated(request)
+        command = urllib.parse.parse_qs(parsed.query)["cmnd"][0]
+        self.requests.append((command, authenticated))
+        if self.web_password and not authenticated:
+            raise urllib.error.HTTPError(url, 401, "Unauthorized", None, None)
+        return io.BytesIO(json.dumps(self._run(command)).encode())
+
+    def _authenticated(self, request) -> bool:
+        header = request.get_header("Authorization")
+        if not header or not header.startswith("Basic "):
+            return False
+        user, _, password = base64.b64decode(header[6:]).decode().partition(":")
+        return bool(self.web_password) and (user, password) == (
+            "admin", self.web_password)
+
+    # -- commands ---------------------------------------------------------
+
+    def commands(self) -> list[str]:
+        """Command words received, in order (arguments dropped)."""
+        return [command.split(" ", 1)[0] for command, _auth in self.requests]
+
+    def _run(self, command: str) -> dict:
+        word, _, arg = command.partition(" ")
+        low = word.lower()
+        if command == "Status 0":
+            return self.status0()
+        if low == "status":
+            return {"StatusSNS": {"Time": "2026-12-26T10:00:00"}}
+        if low in ("webpassword", "webpassword2"):
+            if low == "webpassword" and arg:
+                self.plain_password_commands.append(word)
+            if arg:
+                self.web_password = arg
+            masked = low.endswith("2") or not arg
+            return {"WebPassword": "****" if masked else self.web_password}
+        if low in ("mqttpassword", "mqttpassword2"):
+            if low == "mqttpassword" and arg:
+                self.plain_password_commands.append(word)
+            if arg:
+                self.mqtt_password = arg
+                self._restart()
+            masked = low.endswith("2") or not arg
+            return {"MqttPassword": "****" if masked else self.mqtt_password}
+        if low == "conconfig" and self.conconfig and self.firmware:
+            return {"ConConfig": {
+                "Port": self.con["ConPort"], "Allow": self.con["ConAllow"],
+                "Protocol": self.con["ConProtocol"],
+                "Syslog": self.con["ConSyslog"], "Name": self.con["ConName"],
+            }}
+        for name in self.con:
+            if low == name.lower() and self.firmware:
+                return self._con(name, arg)
+        for name in self.settings:
+            if low == name.lower():
+                if arg:
+                    kind = type(self.settings[name])
+                    self.settings[name] = kind(arg)
+                    if low in RESTARTING:
+                        self._restart()
+                return {name: self.settings[name]}
+        return {"Command": "Unknown"}
+
+    def _con(self, name: str, arg: str) -> dict:
+        if arg:
+            if name == "ConAllow":
+                if arg == "bad":
+                    return {name: "Error"}
+                self.con[name] = "" if arg.lower() == "none" else arg
+            elif name == "ConName":
+                self.con[name] = arg
+            else:
+                self.con[name] = int(arg)
+        value = self.con[name]
+        if name == "ConAllow" and not value:
+            value = "none"
+        return {name: value}
+
+    def _restart(self) -> None:
+        self.restarts += 1
+        for name in self.lose_after_restart:
+            self.settings[name] = "lost"
+
+    def status0(self) -> dict:
+        s = self.settings
+        return {
+            "Status": {"DeviceName": s["DeviceName"],
+                       "FriendlyName": [s["FriendlyName1"]],
+                       "Topic": s["Topic"], "Module": 0},
+            "StatusNET": {"Hostname": s["Hostname"], "Mac": self.mac,
+                          "IPAddress": self.ip},
+            "StatusMQT": {"MqttHost": s["MqttHost"], "MqttPort": s["MqttPort"],
+                          "MqttClient": "DVES_5A29", "MqttUser": s["MqttUser"]},
+            "StatusFWR": {"Version": "16.1.0(uart)"},
+            "StatusSTS": {"Uptime": "0T00:10:00", "MqttCount": 1,
+                          "Wifi": {"SSId": "iot", "RSSI": 80, "Signal": -60}},
+            "StatusLOG": {"SysLog": s["SysLog"], "LogHost": s["LogHost"],
+                          "LogPort": s["LogPort"]},
+        }

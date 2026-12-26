@@ -1,0 +1,163 @@
+"""Tests for the authenticated Tasmota HTTP layer (console adapters)."""
+
+import urllib.error
+
+import pytest
+
+from gdoc2netcfg.supplements.tasmota_http import (
+    AUTH_REQUIRED,
+    INVALID,
+    OK,
+    UNREACHABLE,
+    AdapterSession,
+    TasmotaAdapterError,
+    reply_value,
+    tasmota_request,
+)
+from tests.fake_console_adapter import FakeAdapter
+
+IP = "10.1.90.41"
+PASSWORD = "fake-fixture-web-password-not-a-real-one"
+
+
+@pytest.fixture
+def adapter(monkeypatch):
+    return FakeAdapter(IP).install(monkeypatch)
+
+
+class TestRequest:
+    def test_plain_request_to_an_adapter_without_a_password(self, adapter):
+        reply = tasmota_request(IP, "ConPort")
+        assert (reply.status, reply.data) == (OK, {"ConPort": 4001})
+
+    def test_every_request_carries_the_devices_own_referer(self, adapter, monkeypatch):
+        seen = []
+        real = adapter.urlopen
+
+        def spy(request, timeout=None):
+            seen.append(request.get_header("Referer"))
+            return real(request, timeout)
+
+        monkeypatch.setattr(
+            "gdoc2netcfg.supplements.tasmota_http.urllib.request.urlopen", spy)
+        tasmota_request(IP, "ConPort")
+        tasmota_request(IP, "ConPort", web_password=PASSWORD)
+        assert seen == [f"http://{IP}/", f"http://{IP}/"]
+
+    def test_401_is_auth_required(self, adapter):
+        adapter.web_password = PASSWORD
+        assert tasmota_request(IP, "ConPort").status == AUTH_REQUIRED
+
+    def test_password_goes_in_a_header_never_in_the_url(self, adapter):
+        adapter.web_password = PASSWORD
+        reply = tasmota_request(IP, "ConPort", web_password=PASSWORD)
+        assert reply.status == OK
+        assert adapter.requests == [("ConPort", True)]
+        assert adapter.urls == [f"http://{IP}/cm?cmnd=ConPort"]
+
+    def test_wrong_password_is_auth_required(self, adapter):
+        adapter.web_password = PASSWORD
+        reply = tasmota_request(IP, "ConPort", web_password="another-fake-one")
+        assert reply.status == AUTH_REQUIRED
+
+    def test_command_is_url_quoted(self, adapter):
+        tasmota_request(IP, "ConAllow 10.1.90.1, 10.1.10.0/24")
+        assert adapter.urls == [
+            f"http://{IP}/cm?cmnd=ConAllow%2010.1.90.1%2C%2010.1.10.0%2F24"]
+        assert adapter.con["ConAllow"] == "10.1.90.1, 10.1.10.0/24"
+
+    def test_no_answer_is_unreachable_and_detail_is_only_a_class_name(self, adapter):
+        adapter.online = False
+        reply = tasmota_request(IP, "WebPassword2 " + PASSWORD)
+        assert (reply.status, reply.detail) == (UNREACHABLE, "URLError")
+
+    def test_other_http_error_is_unreachable(self, monkeypatch):
+        def boom(request, timeout=None):
+            raise urllib.error.HTTPError(request.full_url, 500, "x", None, None)
+
+        monkeypatch.setattr(
+            "gdoc2netcfg.supplements.tasmota_http.urllib.request.urlopen", boom)
+        reply = tasmota_request(IP, "ConPort")
+        assert (reply.status, reply.detail) == (UNREACHABLE, "HTTP 500")
+
+    @pytest.mark.parametrize("body", [b"<html>", b"[1, 2]"])
+    def test_non_object_reply_is_invalid(self, monkeypatch, body):
+        import io
+
+        monkeypatch.setattr(
+            "gdoc2netcfg.supplements.tasmota_http.urllib.request.urlopen",
+            lambda request, timeout=None: io.BytesIO(body))
+        assert tasmota_request(IP, "ConPort").status == INVALID
+
+    def test_old_firmware_warning_body_is_auth_required(self, monkeypatch):
+        import io
+
+        body = b'{"WARNING":"Need user=<username>&password=<password>"}'
+        monkeypatch.setattr(
+            "gdoc2netcfg.supplements.tasmota_http.urllib.request.urlopen",
+            lambda request, timeout=None: io.BytesIO(body))
+        assert tasmota_request(IP, "ConPort").status == AUTH_REQUIRED
+
+
+class TestAdapterSession:
+    def test_before_the_password_is_set_no_password_is_sent(self, adapter):
+        session = AdapterSession(IP, PASSWORD)
+        assert session.command("ConPort") == {"ConPort": 4001}
+        assert session.password_set is False
+        assert adapter.requests == [("ConPort", False)]
+
+    def test_after_the_password_is_set_it_retries_with_it(self, adapter):
+        adapter.web_password = PASSWORD
+        session = AdapterSession(IP, PASSWORD)
+        assert session.command("ConPort") == {"ConPort": 4001}
+        assert session.password_set is True
+        assert adapter.requests == [("ConPort", False), ("ConPort", True)]
+        # ... and from then on sends it straight away.
+        session.command("ConName")
+        assert adapter.requests[2:] == [("ConName", True)]
+
+    def test_password_wanted_but_no_secret_configured(self, adapter):
+        adapter.web_password = PASSWORD
+        with pytest.raises(TasmotaAdapterError, match="web_secret is not set"):
+            AdapterSession(IP, None).command("ConPort")
+
+    def test_derived_password_rejected(self, adapter):
+        adapter.web_password = "set-by-hand-fake"
+        with pytest.raises(TasmotaAdapterError, match="rejected the derived") as exc:
+            AdapterSession(IP, PASSWORD).command("ConPort")
+        assert PASSWORD not in str(exc.value)
+        assert "set-by-hand-fake" not in str(exc.value)
+
+    def test_unreachable_names_the_command_word_only(self, adapter):
+        adapter.online = False
+        with pytest.raises(TasmotaAdapterError) as exc:
+            AdapterSession(IP, PASSWORD).command("WebPassword2 " + PASSWORD)
+        assert str(exc.value) == f"{IP}: WebPassword2 failed (URLError)"
+
+    def test_password_is_not_in_the_repr(self):
+        assert PASSWORD not in repr(AdapterSession(IP, PASSWORD))
+
+    def test_requires_password(self, adapter):
+        session = AdapterSession(IP, PASSWORD)
+        assert session.requires_password() is False
+        adapter.web_password = PASSWORD
+        assert session.requires_password() is True
+
+    def test_password_now_set_switches_to_authenticated(self, adapter):
+        session = AdapterSession(IP, PASSWORD)
+        session.command("WebPassword2 " + PASSWORD)
+        session.password_now_set()
+        session.command("ConPort")
+        assert adapter.requests[-1] == ("ConPort", True)
+
+
+class TestReplyValue:
+    def test_number_and_string(self):
+        assert reply_value({"ConPort": 4001}, "ConPort") == "4001"
+        assert reply_value({"ConAllow": "10.1.90.1"}, "ConAllow") == "10.1.90.1"
+
+    def test_key_case_is_ignored(self):
+        assert reply_value({"CONNAME": "desktop"}, "ConName") == "desktop"
+
+    def test_unknown_command(self):
+        assert reply_value({"Command": "Unknown"}, "ConName") is None

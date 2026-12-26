@@ -1,0 +1,217 @@
+"""Tasmota HTTP commands for devices that may have a WebPassword.
+
+Only the serial-console adapters get a WebPassword from this project
+(``tasmota configure`` sets it; see ``derivations.console_adapters``), so
+only they are talked to through this module. Every other Tasmota device
+keeps the plain unauthenticated requests in ``tasmota.py`` and
+``tasmota_configure.py``.
+
+Tasmota cannot report its WebPassword, and once one is set its ``/cm``
+endpoint answers 401 to a request without it (checked in the source of
+Tasmota 16.1.0, ``HandleHttpCommand``). So an adapter is asked without a
+password first and, on 401, again with the derived one. The password
+travels in an HTTP Basic ``Authorization`` header (user ``admin``), which
+that handler prefers over the legacy ``user=``/``password=`` query
+arguments: a URL with the password in it would end up in error messages.
+
+Every request also carries ``Referer: http://<ip>/``. Tasmota refuses a
+privileged request whose Referer does not name the device itself unless
+SetOption128 is on (``HttpCheckPriviledgedAccess``, same source), and the
+adapter firmware 0.1.1 ships with that check active.
+
+Nothing here ever puts the password in a URL, a return value, an
+exception, a ``repr`` or a log line.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass, field
+
+#: Tasmota's fixed web user name (``WEB_USERNAME``).
+WEB_USERNAME = "admin"
+
+#: Reply statuses of ``tasmota_request``.
+OK = "ok"
+AUTH_REQUIRED = "auth_required"
+UNREACHABLE = "unreachable"
+INVALID = "invalid"
+
+
+@dataclass(frozen=True)
+class WebReply:
+    """Outcome of one ``/cm`` request.
+
+    Attributes:
+        status: ``OK`` (``data`` holds the JSON object), ``AUTH_REQUIRED``
+            (401, or the pre-401 ``WARNING`` body of old firmware),
+            ``UNREACHABLE`` (no HTTP answer, or an unexpected HTTP error)
+            or ``INVALID`` (an answer that is not a JSON object).
+        data: Parsed JSON object when ``status`` is ``OK``.
+        detail: Human-readable reason for a non-``OK`` status.
+    """
+
+    status: str
+    data: dict | None = None
+    detail: str = ""
+
+
+class TasmotaAdapterError(Exception):
+    """An adapter could not be talked to; the message is safe to print."""
+
+
+class TasmotaAuthError(TasmotaAdapterError):
+    """The adapter wants a web password we do not have, or refused ours.
+
+    Unlike a missing answer, waiting and asking again cannot fix this.
+    """
+
+
+def _is_legacy_auth_warning(data: dict) -> bool:
+    """Firmware before the 401 answered 200 with only a WARNING asking for
+    ``user=<username>&password=<password>``."""
+    warning = data.get("WARNING")
+    return (
+        len(data) == 1
+        and isinstance(warning, str)
+        and "password" in warning.lower()
+    )
+
+
+def tasmota_request(
+    ip: str,
+    command: str,
+    *,
+    web_password: str | None = None,
+    timeout: float = 5.0,
+) -> WebReply:
+    """Send one command to ``http://<ip>/cm``.
+
+    Args:
+        ip: Device IPv4 address.
+        command: Tasmota command string (e.g. ``"ConName"``).
+        web_password: Sent as HTTP Basic credentials when not None.
+        timeout: HTTP request timeout in seconds.
+    """
+    url = f"http://{ip}/cm?cmnd={urllib.parse.quote(command, safe='')}"
+    request = urllib.request.Request(url)
+    # "http://" then the device's own address then "/": the form Tasmota's
+    # referer check looks for at offset 7.
+    request.add_header("Referer", f"http://{ip}/")
+    if web_password is not None:
+        token = base64.b64encode(
+            f"{WEB_USERNAME}:{web_password}".encode()
+        ).decode("ascii")
+        request.add_header("Authorization", f"Basic {token}")
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            body = response.read()
+    except urllib.error.HTTPError as exc:
+        if exc.code == 401:
+            return WebReply(AUTH_REQUIRED, detail="HTTP 401")
+        return WebReply(UNREACHABLE, detail=f"HTTP {exc.code}")
+    except (urllib.error.URLError, OSError, TimeoutError) as exc:
+        # Only the exception's class: its text can quote the request.
+        return WebReply(UNREACHABLE, detail=type(exc).__name__)
+    try:
+        data = json.loads(body)
+    except json.JSONDecodeError:
+        return WebReply(INVALID, detail="reply is not JSON")
+    if not isinstance(data, dict):
+        return WebReply(INVALID, detail="reply is not a JSON object")
+    if _is_legacy_auth_warning(data):
+        return WebReply(AUTH_REQUIRED, detail="device asked for a password")
+    return WebReply(OK, data=data)
+
+
+@dataclass
+class AdapterSession:
+    """Commands to one adapter, before or after its WebPassword is set.
+
+    The first command goes out without a password. If the adapter asks for
+    one, the derived password is tried, and from then on every command
+    carries it. ``password_set`` records what was learnt: None until the
+    first answer, then whether the adapter has a WebPassword.
+
+    Attributes:
+        ip: Adapter IPv4 address.
+        web_password: The derived WebPassword, or None when ``[tasmota]
+            web_secret`` is not configured.
+        timeout: Per-request timeout in seconds.
+    """
+
+    ip: str
+    web_password: str | None = field(default=None, repr=False)
+    timeout: float = 5.0
+    password_set: bool | None = None
+
+    def _request(self, command: str, authenticated: bool) -> WebReply:
+        return tasmota_request(
+            self.ip, command,
+            web_password=self.web_password if authenticated else None,
+            timeout=self.timeout,
+        )
+
+    def command(self, command: str) -> dict:
+        """Run *command*; return the reply's JSON object.
+
+        Raises:
+            TasmotaAdapterError: the adapter did not answer, answered
+                something that is not JSON, wants a password while no
+                ``web_secret`` is configured, or rejected the derived one.
+                The message names the command word only, never its
+                argument (which may be the password being set).
+        """
+        word = command.split(" ", 1)[0]
+        reply = self._request(command, authenticated=bool(self.password_set))
+        if reply.status == AUTH_REQUIRED and not self.password_set:
+            if self.web_password is None:
+                raise TasmotaAuthError(
+                    f"{self.ip} asks for a web password, but [tasmota] "
+                    "web_secret is not set, so none can be derived"
+                )
+            self.password_set = True
+            reply = self._request(command, authenticated=True)
+        if reply.status == AUTH_REQUIRED:
+            raise TasmotaAuthError(
+                f"{self.ip} rejected the derived web password: its "
+                "WebPassword was set by hand or from a different "
+                "[tasmota] web_secret (reset it on the device, or set it "
+                "to the output of `tasmota show-web-password`)"
+            )
+        if reply.status != OK:
+            raise TasmotaAdapterError(
+                f"{self.ip}: {word} failed ({reply.detail})"
+            )
+        if self.password_set is None:
+            self.password_set = False
+        assert reply.data is not None
+        return reply.data
+
+    def password_now_set(self) -> None:
+        """Record that WebPassword was just set: later commands carry it."""
+        if self.web_password is None:
+            raise AssertionError("no web password to authenticate with")
+        self.password_set = True
+
+    def requires_password(self) -> bool:
+        """True when a request WITHOUT the password is now refused."""
+        return self._request("Status 8", authenticated=False).status == AUTH_REQUIRED
+
+
+def reply_value(reply: dict, command: str) -> str | None:
+    """The value a command reply carries for *command*, as a string.
+
+    Tasmota answers ``{"ConPort":4001}`` / ``{"ConAllow":"10.1.90.1"}``;
+    the key is matched without regard to case. None when the reply has no
+    such key (``{"Command":"Unknown"}`` from firmware without the command).
+    """
+    wanted = command.lower()
+    for key, value in reply.items():
+        if key.lower() == wanted:
+            return str(value)
+    return None

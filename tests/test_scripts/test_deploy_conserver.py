@@ -179,3 +179,16 @@ def test_main_does_not_commit_when_nothing_changed(layout, monkeypatch):
     monkeypatch.setattr(deploy_conserver.subprocess, "run", no_subprocess)
 
     assert deploy_conserver.main(["--out", str(out)]) == 0
+
+
+def test_main_without_permission_changes_nothing_and_exits_two(layout, monkeypatch, capsys):
+    out, etc, calls = layout
+
+    def denied(out, dry):
+        raise PermissionError(13, "Permission denied", str(etc / "conserver"))
+
+    monkeypatch.setattr(deploy_conserver, "deploy", denied)
+
+    assert deploy_conserver.main(["--out", str(out)]) == 2
+    assert "run as root" in capsys.readouterr().err
+    assert calls == []

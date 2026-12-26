@@ -130,7 +130,13 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
 
     print("== conserver consoles ==")
-    status, touched = deploy(Path(args.out), args.dry_run)
+    try:
+        status, touched = deploy(Path(args.out), args.dry_run)
+    except PermissionError as exc:
+        print(f"deploy_conserver: cannot read {exc.filename} "
+              f"({exc.strerror}) — run as root. Nothing was changed.",
+              file=sys.stderr)
+        return 2
     if status != 0 or not touched:
         return status
 

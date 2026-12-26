@@ -15,6 +15,7 @@ address, when in truth their reservations had never been installed).
 
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -336,15 +337,25 @@ def conserver_included(etc: Path = ETC) -> bool:
     files are only ever read: a missing include is reported to the
     operator, never added for them.  Included paths are absolute under
     ``/etc``; they are read under *etc* so a test tree works.
+
+    Raises:
+        PermissionError: a config file exists but cannot be read (the
+            caller is not root).
     """
     target = conserver_include_target()
     seen: set[Path] = set()
 
     def visit(path: Path, depth: int) -> bool:
-        if depth > _CONSERVER_INCLUDE_DEPTH or path in seen or not path.is_file():
+        if depth > _CONSERVER_INCLUDE_DEPTH or path in seen:
             return False
         seen.add(path)
-        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except (FileNotFoundError, IsADirectoryError, NotADirectoryError):
+            return False
+        # PermissionError is NOT caught: consoles/ is 0700, and "cannot
+        # read it" must never be reported as "the include is missing".
+        for line in text.splitlines():
             if not line.startswith("#include") or not line[8:9].isspace():
                 continue
             name = line[8:].strip()
@@ -459,5 +470,14 @@ def find_drift(out: Path, *, etc: Path = ETC) -> list[Drift]:
     for src, dst in syslog_pairs(out, etc):
         drift += _compare("syslog", src, dst)
     if conserver_deployed(etc):
-        drift += _compare("conserver", *conserver_pair(out, etc))
+        src, dst = conserver_pair(out, etc)
+        # /etc/conserver/consoles is 0700 (conserver's own user).  Path.exists
+        # answers False for a file it may not look at, which would turn "not
+        # allowed to compare" into "missing"; stat says which it is, and a
+        # PermissionError reaches the caller.
+        try:
+            os.stat(dst)
+        except FileNotFoundError:
+            pass
+        drift += _compare("conserver", src, dst)
     return drift

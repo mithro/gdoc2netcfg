@@ -6,7 +6,10 @@ apart.  Every test builds a real OUT tree and a real ETC tree under tmp_path;
 nothing is mocked.
 """
 
+import os
 from pathlib import Path
+
+import pytest
 
 from gdoc2netcfg import deploy_map
 
@@ -652,3 +655,33 @@ def test_make_deploy_conserver_generates_then_runs_the_deploy_script():
     ]
     # The hand-written conserver files are never written from the Makefile.
     assert "/etc/conserver" not in "\n".join(recipe)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can read a 0700 directory")
+class TestConserverUnreadable:
+    """/etc/conserver/consoles is 0700 on the router: a run that may not
+    look inside must say so, never 'missing' or 'not included'."""
+
+    @pytest.fixture
+    def locked(self, tmp_path):
+        out, etc = tmp_path / "out", tmp_path / "etc"
+        write(out / "etc" / CONSOLE_FILE, "default esp32-uart {}\n")
+        write(etc / CONSOLE_FILE, "default esp32-uart {}\n")
+        write(etc / "conserver" / "conserver.cf",
+              "#include /etc/conserver/consoles/all.cf\n")
+        write(etc / "conserver" / "consoles" / "all.cf",
+              "#include /etc/conserver/consoles/gdoc2netcfg.cf\n")
+        consoles = etc / "conserver" / "consoles"
+        consoles.chmod(0o000)
+        yield out, etc
+        consoles.chmod(0o755)
+
+    def test_drift_check_raises_instead_of_reporting_missing(self, locked):
+        out, etc = locked
+        with pytest.raises(PermissionError):
+            deploy_map.find_drift(out, etc=etc)
+
+    def test_include_check_raises_instead_of_reporting_absent(self, locked):
+        _out, etc = locked
+        with pytest.raises(PermissionError):
+            deploy_map.conserver_included(etc)

@@ -257,6 +257,33 @@ def adapter_web_password(
     return web_password(tasmota_config.web_secret, host)
 
 
+def adapter_address(host: Host) -> str:
+    """The one address a console adapter is talked to at: its sheet IPv4.
+
+    ``host.tasmota_data.ip`` is what the device reported at the last scan,
+    and the scan identifies devices by MAC wherever they answer. The
+    derived web password must not follow a device-reported address, so an
+    adapter is configured at its sheet address or not at all.
+
+    Raises:
+        ValueError: the adapter has no sheet IPv4, or the last scan found
+            it at a different address.
+    """
+    sheet_ip = host.first_ipv4
+    if sheet_ip is None:
+        raise ValueError("console adapter with no IPv4 address in the sheet")
+    seen_ip = host.tasmota_data.ip if host.tasmota_data is not None else ""
+    if seen_ip != str(sheet_ip):
+        raise ValueError(
+            f"the last scan found this console adapter at {seen_ip or '?'}, "
+            f"but the sheet says {sheet_ip}. Its web password is only sent "
+            "to the sheet address, so nothing was sent. Get the adapter "
+            "onto its sheet address (is its DHCP reservation deployed?), "
+            "then run `tasmota scan` and configure again"
+        )
+    return str(sheet_ip)
+
+
 def resolve_console_target(
     host: Host,
     all_hosts: list[Host],
@@ -569,7 +596,9 @@ def configure_tasmota_device(
     A console adapter (``Console Of`` row) is handled differently in three
     ways, and no other device is: it is talked to through an
     ``AdapterSession`` (Referer header, web password when it asks for
-    one); its console settings are read LIVE, also under ``dry_run``,
+    one), and only at its sheet address (``adapter_address``: a scan that
+    found it elsewhere makes this host fail); its console settings are
+    read LIVE, also under ``dry_run``,
     because the cached scan does not carry them (reads only: a dry run
     still changes nothing, and says so truthfully or fails); and its
     pushes are ordered and read back (see ``_push_to_adapter``).
@@ -603,9 +632,18 @@ def configure_tasmota_device(
             print(f"  {host.hostname}: no IP in Tasmota data", file=sys.stderr)
         return False
 
+    session: AdapterSession | None = None
+    if is_console_adapter(host):
+        try:
+            ip = adapter_address(host)
+        except ValueError as exc:
+            # Always printed, also under --dry-run: nothing is read from
+            # or sent to an adapter that is not where the sheet puts it.
+            print(f"  {host.hostname}: ERROR: {exc}", file=sys.stderr)
+            return False
+
     drifts = compute_drift(host, mqtt_config, tasmota_config, syslog)
 
-    session: AdapterSession | None = None
     if is_console_adapter(host):
         session = AdapterSession(
             ip, console.web_password if console is not None else web_password,

@@ -564,6 +564,33 @@ class TestConfigure:
         assert rig.configure() is False
         assert "the adapter did not come back" in capsys.readouterr().err
 
+    @pytest.mark.parametrize("dry_run", [False, True])
+    def test_adapter_last_seen_at_another_address_is_refused(
+        self, rig, capsys, dry_run,
+    ):
+        # The device-reported address of the last scan is not the sheet's.
+        enrich_hosts_with_tasmota(rig.hosts, {
+            ADAPTER: {"ip": "10.1.90.77", "mac": rig.device.mac, "mqtt_count": 1},
+        })
+        config = _config()
+        ok = configure_tasmota_device(
+            rig.host, MQTT, config, dry_run=dry_run,
+            console=ConsoleTarget("rpi5-8gb-portable", "10.1.90.1", rig.web_password),
+            web_password=rig.web_password,
+        )
+        assert ok is False
+        err = capsys.readouterr().err
+        assert f"{ADAPTER}: ERROR:" in err
+        assert "10.1.90.77" in err and "10.1.90.41" in err
+        # No request went anywhere: not to the scanned address, and not
+        # to the sheet's either.
+        assert rig.device.urls == []
+
+    def test_adapter_is_talked_to_at_its_sheet_address(self, rig):
+        assert rig.configure() is True
+        assert {url.split("/")[2] for url in rig.device.urls} == {"10.1.90.41"}
+        assert str(rig.host.first_ipv4) == "10.1.90.41"
+
     def test_console_host_unset_leaves_console_settings_alone(self, rig):
         config = _config(console_host="")
         assert rig.configure(config) is True

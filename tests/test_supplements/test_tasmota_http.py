@@ -165,6 +165,32 @@ class TestOverRealHttp:
         assert [path for _m, path, _h in server.seen] == ["/cm?cmnd=ConPort"]
 
 
+    def test_answer_cut_short_is_unreachable_not_a_crash(self, device):
+        address, server = device
+
+        def answer(handler):
+            handler.send_response(200)
+            handler.send_header("Content-Length", "100")
+            handler.end_headers()
+            handler.wfile.write(b'{"Con')
+
+        server.answer = answer
+        reply = tasmota_request(address, "ConPort")
+        assert (reply.status, reply.detail) == (UNREACHABLE, "IncompleteRead")
+
+    def test_answer_that_is_not_http_is_unreachable_not_a_crash(self, device):
+        address, server = device
+        server.answer = lambda handler: handler.wfile.write(b"console login:\r\n")
+        reply = tasmota_request(address, "ConPort")
+        assert (reply.status, reply.detail) == (UNREACHABLE, "BadStatusLine")
+
+    def test_session_reports_a_broken_answer_as_an_adapter_error(self, device):
+        address, server = device
+        server.answer = lambda handler: handler.wfile.write(b"console login:\r\n")
+        with pytest.raises(TasmotaAdapterError, match="ConPort failed"):
+            AdapterSession(address, PASSWORD).command("ConPort")
+
+
 class TestAdapterSession:
     def test_before_the_password_is_set_no_password_is_sent(self, adapter):
         session = AdapterSession(IP, PASSWORD)

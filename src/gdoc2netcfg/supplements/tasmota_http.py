@@ -26,6 +26,7 @@ exception, a ``repr`` or a log line.
 from __future__ import annotations
 
 import base64
+import http.client
 import json
 import urllib.error
 import urllib.parse
@@ -49,7 +50,8 @@ class WebReply:
     Attributes:
         status: ``OK`` (``data`` holds the JSON object), ``AUTH_REQUIRED``
             (401, or the pre-401 ``WARNING`` body of old firmware),
-            ``UNREACHABLE`` (no HTTP answer, or an unexpected HTTP error)
+            ``UNREACHABLE`` (no usable HTTP answer: none at all, one cut
+            short, one that is not HTTP; or an unexpected HTTP error)
             or ``INVALID`` (an answer that is not a JSON object).
         data: Parsed JSON object when ``status`` is ``OK``.
         detail: Human-readable reason for a non-``OK`` status.
@@ -140,7 +142,13 @@ def tasmota_request(
         if exc.code == 401:
             return WebReply(AUTH_REQUIRED, detail="HTTP 401")
         return WebReply(UNREACHABLE, detail=f"HTTP {exc.code}")
-    except (urllib.error.URLError, OSError, TimeoutError) as exc:
+    except (
+        urllib.error.URLError, OSError, TimeoutError,
+        http.client.HTTPException,
+    ) as exc:
+        # http.client's own errors (an answer cut short is IncompleteRead,
+        # one that is not HTTP is BadStatusLine) are no URLError or OSError;
+        # uncaught, one adapter would end `configure --all` or the scan.
         # Only the exception's class: its text can quote the request.
         return WebReply(UNREACHABLE, detail=type(exc).__name__)
     try:

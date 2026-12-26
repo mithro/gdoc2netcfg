@@ -236,8 +236,24 @@ class AdapterSession:
         self.password_set = True
 
     def requires_password(self) -> bool:
-        """True when a request WITHOUT the password is now refused."""
-        return self._request("Status 8", authenticated=False).status == AUTH_REQUIRED
+        """Whether a request WITHOUT the password is refused right now.
+
+        True on 401, False when the adapter answers the request.
+
+        Raises:
+            TasmotaAdapterError: neither happened (no answer, an HTTP
+                error, not JSON), so it cannot be told. That is not a
+                "no": the caller asks again or fails.
+        """
+        reply = self._request("Status 8", authenticated=False)
+        if reply.status == AUTH_REQUIRED:
+            return True
+        if reply.status == OK:
+            return False
+        raise TasmotaAdapterError(
+            f"{self.ip}: could not tell whether a web password is "
+            f"required ({reply.detail})"
+        )
 
 
 def reply_value(reply: dict, command: str) -> str | None:

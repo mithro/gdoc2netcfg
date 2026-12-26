@@ -14,6 +14,7 @@ from gdoc2netcfg.supplements.tasmota_http import (
     UNREACHABLE,
     AdapterSession,
     TasmotaAdapterError,
+    TasmotaAuthError,
     reply_value,
     tasmota_request,
 )
@@ -234,6 +235,13 @@ class TestAdapterSession:
         assert session.requires_password() is False
         adapter.web_password = PASSWORD
         assert session.requires_password() is True
+
+    def test_requires_password_with_no_answer_is_not_a_no(self, adapter):
+        adapter.web_password = PASSWORD
+        adapter.online = False
+        with pytest.raises(TasmotaAdapterError, match="could not tell") as exc:
+            AdapterSession(IP, PASSWORD).requires_password()
+        assert not isinstance(exc.value, TasmotaAuthError)
 
     def test_password_now_set_switches_to_authenticated(self, adapter):
         session = AdapterSession(IP, PASSWORD)

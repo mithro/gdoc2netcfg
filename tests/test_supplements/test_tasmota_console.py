@@ -4,6 +4,8 @@ The adapter is `tests.fake_console_adapter.FakeAdapter`; everything above
 the HTTP call is the real code, fed by the shared sheet fixture.
 """
 
+import urllib.error
+
 import pytest
 
 from gdoc2netcfg.config import MqttBrokerConfig, TasmotaConfig
@@ -462,6 +464,56 @@ class TestConfigure:
         # Nothing that restarts the adapter was sent after the failure.
         assert rig.device.restarts == 0
         assert "Hostname" not in rig.device.commands()
+
+    @staticmethod
+    def _lose_password_checks(rig, monkeypatch, times, after_restarts):
+        """Let *times* unauthenticated ``Status 8`` requests go unanswered,
+        once the adapter has restarted *after_restarts* times."""
+        real = rig.device.urlopen
+        left = [times]
+
+        def flaky(request, timeout=None):
+            if (
+                "Status%208" in request.full_url
+                and not request.get_header("Authorization")
+                and rig.device.restarts >= after_restarts
+                and left[0] > 0
+            ):
+                left[0] -= 1
+                raise urllib.error.URLError("timed out")
+            return real(request, timeout)
+
+        monkeypatch.setattr("gdoc2netcfg.supplements.tasmota_http._open", flaky)
+
+    @pytest.mark.parametrize("after_restarts", [0, 1], ids=["at-once", "restarted"])
+    def test_password_check_that_times_out_once_is_asked_again(
+        self, rig, monkeypatch, capsys, after_restarts,
+    ):
+        self._lose_password_checks(rig, monkeypatch, 1, after_restarts)
+        assert rig.configure(verbose=True) is True
+        err = capsys.readouterr().err
+        assert "Verified: WebPassword is enforced" in err
+        assert "Verified: settings held across the restart" in err
+
+    def test_password_check_with_no_answer_at_once_is_not_read_as_unprotected(
+        self, rig, monkeypatch, capsys,
+    ):
+        self._lose_password_checks(rig, monkeypatch, 99, 0)
+        assert rig.configure() is False
+        err = capsys.readouterr().err
+        assert "could not tell" in err
+        assert "still answers without a password" not in err
+        assert rig.device.restarts == 0
+
+    def test_password_check_with_no_answer_after_the_restart_is_a_failure(
+        self, rig, monkeypatch, capsys,
+    ):
+        self._lose_password_checks(rig, monkeypatch, 99, 1)
+        assert rig.configure(verbose=True) is False
+        err = capsys.readouterr().err
+        assert "could not tell" in err
+        assert "no longer asked for" not in err
+        assert "Verified: settings held" not in err
 
     def test_adapter_slow_to_come_back_is_waited_for(self, rig, monkeypatch):
         naps = []

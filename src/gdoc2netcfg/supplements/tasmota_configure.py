@@ -217,6 +217,10 @@ _RESTART_SETTLE_SECONDS = 5.0
 _RESTART_WAIT_SECONDS = 60.0
 _RESTART_POLL_SECONDS = 2.0
 
+# How often an adapter is asked whether it requires its web password before
+# "it did not say" becomes a failure.
+_PASSWORD_CHECK_ATTEMPTS = 4
+
 
 @dataclass(frozen=True)
 class ConsoleTarget:
@@ -731,6 +735,25 @@ def _wait_for_adapter(session: AdapterSession) -> dict:
         waited += _RESTART_POLL_SECONDS
 
 
+def _password_enforced(session: AdapterSession) -> bool:
+    """Whether the adapter refuses a request without its web password.
+
+    One lost request must not decide this either way, so the adapter is
+    asked up to ``_PASSWORD_CHECK_ATTEMPTS`` times.
+
+    Raises:
+        TasmotaAdapterError: it never gave an answer to tell from.
+    """
+    for attempt in range(1, _PASSWORD_CHECK_ATTEMPTS + 1):
+        try:
+            return session.requires_password()
+        except TasmotaAdapterError:
+            if attempt == _PASSWORD_CHECK_ATTEMPTS:
+                raise
+        time.sleep(_RESTART_POLL_SECONDS)
+    raise AssertionError("unreachable")
+
+
 def _push_to_adapter(
     host: Host,
     session: AdapterSession,
@@ -791,7 +814,7 @@ def _push_to_adapter(
             return False
         session.password_now_set()
         try:
-            enforced = session.requires_password()
+            enforced = _password_enforced(session)
             session.command("Status 8")
         except TasmotaAdapterError as exc:
             report_failure("WebPassword ****", f"not accepted afterwards: {exc}")
@@ -813,11 +836,15 @@ def _push_to_adapter(
 
     try:
         status = _parse_tasmota_status(_wait_for_adapter(session))
-        still_enforced = (
-            session.requires_password() if session.password_set else True
-        )
     except TasmotaAdapterError as exc:
         report_failure("restart", f"the adapter did not come back: {exc}")
+        return False
+    try:
+        still_enforced = (
+            _password_enforced(session) if session.password_set else True
+        )
+    except TasmotaAdapterError as exc:
+        report_failure("WebPassword ****", f"not checked after the restart: {exc}")
         return False
     for name in restarting:
         if name in _MASKED_FIELDS:

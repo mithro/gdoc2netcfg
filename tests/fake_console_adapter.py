@@ -7,6 +7,10 @@ console-bridge driver's command handlers):
 * a request whose Referer is not ``http://<ip>/`` is dropped;
 * once a WebPassword is set, a request without matching HTTP Basic
   credentials for user ``admin`` gets 401;
+* the command is the ``cmnd`` argument, from the URL's query or from a
+  POSTed ``application/x-www-form-urlencoded`` body (the web server
+  library puts both into the same argument list); with neither, the
+  answer is ``{"WARNING":"Enter command cmnd="}``;
 * ``ConName``/``ConAllow``/``ConPort``/``ConProtocol``/``ConSyslog`` answer
   ``{"<Command>": value}`` (number or string), ``ConAllow`` reporting an
   empty list as ``"none"``;
@@ -57,6 +61,7 @@ class FakeAdapter:
         self.lose_after_restart: set[str] = set()   # settings a restart drops
         self.requests: list[tuple[str, bool]] = []  # (command, authenticated)
         self.urls: list[str] = []
+        self.posted: list[str] = []     # command words that came in a body
         self.plain_password_commands: list[str] = []
 
     # -- wiring -----------------------------------------------------------
@@ -75,12 +80,21 @@ class FakeAdapter:
         if request.get_header("Referer") != f"http://{self.ip}/":
             raise urllib.error.URLError("connection reset")  # referer denied
         authenticated = self._authenticated(request)
-        command = urllib.parse.parse_qs(parsed.query)["cmnd"][0]
+        query = parsed.query
+        if request.data is not None:
+            content_type = request.get_header("Content-type", "")
+            if content_type.startswith("application/x-www-form-urlencoded"):
+                query += "&" + request.data.decode()
+        command = urllib.parse.parse_qs(query).get("cmnd", [""])[0]
+        if request.data is not None:
+            self.posted.append(command.split(" ", 1)[0])
         self.requests.append((command, authenticated))
         if self.http_error is not None:
             raise urllib.error.HTTPError(url, self.http_error, "Error", None, None)
         if self.web_password and not authenticated:
             raise urllib.error.HTTPError(url, 401, "Unauthorized", None, None)
+        if not command:
+            return io.BytesIO(b'{"WARNING":"Enter command cmnd="}')
         return io.BytesIO(json.dumps(self._run(command)).encode())
 
     def _authenticated(self, request) -> bool:

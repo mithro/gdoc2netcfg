@@ -365,11 +365,28 @@ class TestConfigure:
         mqtt_password = password(MQTT_SECRET, rig.host)
         for secret in (rig.web_password, mqtt_password, WEB_SECRET, MQTT_SECRET):
             assert secret not in captured.out + captured.err
-        # The web password is never in a URL; it is the argument of
-        # exactly one command, the one that sets it.
-        with_password = [u for u in rig.device.urls if rig.web_password in u]
-        assert len(with_password) == 1
-        assert "cmnd=WebPassword2%20" in with_password[0]
+        # No password is ever in a URL: the two commands that set one
+        # are POSTed, and nothing else is.
+        for secret in (rig.web_password, mqtt_password):
+            assert not any(secret in url for url in rig.device.urls)
+        assert rig.device.posted == ["WebPassword2", "MqttPassword2"]
+
+    def test_password_command_the_adapter_does_not_acknowledge_is_a_failure(
+        self, rig, capsys, monkeypatch,
+    ):
+        real = rig.device._run
+
+        def deaf(command):
+            if command.startswith("WebPassword2 "):
+                return {"WARNING": "Enter command cmnd="}
+            return real(command)
+
+        monkeypatch.setattr(rig.device, "_run", deaf)
+        assert rig.configure() is False
+        err = capsys.readouterr().err
+        assert "FAILED: WebPassword **** (the adapter did not acknowledge it)" in err
+        assert rig.web_password not in err
+        assert rig.device.restarts == 0
 
     def test_second_run_finds_no_drift_and_authenticates(self, rig, capsys):
         rig.configure()

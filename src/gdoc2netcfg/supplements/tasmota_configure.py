@@ -210,6 +210,7 @@ _RESTARTING_FIELDS = (
 # Passwords are set with the index-2 form (WebPassword2, MqttPassword2): it
 # answers with asterisks, where the plain form answers with the password,
 # and that answer is also logged by the device (and so sent to syslog).
+# They are sent in a POST body, so they are in no URL either.
 _MASKED_FIELDS = frozenset({"MqttPassword", _WEB_PASSWORD_FIELD})
 
 # How long an adapter may take to come back after a restart.
@@ -788,9 +789,15 @@ def _push_to_adapter(
         command = f"{name}2 {value}" if masked else f"{name} {value}"
         shown = f"{name} ****" if masked else f"{name} {value}"
         try:
-            reply = session.command(command)
+            # A password goes in a POST body, never in the URL.
+            reply = session.command(command, in_body=masked)
         except TasmotaAdapterError as exc:
             report_failure(shown, str(exc))
+            return False
+        if masked and reply_value(reply, name) is None:
+            # The …2 form answers {"<Command>":"****"}. Anything else means
+            # the adapter did not run the command.
+            report_failure(shown, "the adapter did not acknowledge it")
             return False
         if name in _CONSOLE_FIELDS:
             answered = reply_value(reply, name)

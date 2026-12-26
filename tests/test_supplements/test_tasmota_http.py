@@ -59,6 +59,13 @@ class TestRequest:
         assert adapter.requests == [("ConPort", True)]
         assert adapter.urls == [f"http://{IP}/cm?cmnd=ConPort"]
 
+    def test_in_body_keeps_the_command_out_of_the_url(self, adapter):
+        reply = tasmota_request(IP, "WebPassword2 " + PASSWORD, in_body=True)
+        assert reply.data == {"WebPassword": "****"}
+        assert adapter.urls == [f"http://{IP}/cm"]
+        assert adapter.posted == ["WebPassword2"]
+        assert adapter.web_password == PASSWORD
+
     def test_wrong_password_is_auth_required(self, adapter):
         adapter.web_password = PASSWORD
         reply = tasmota_request(IP, "ConPort", web_password="another-fake-one")
@@ -110,6 +117,11 @@ class _Device(http.server.BaseHTTPRequestHandler):
         self.server.seen.append((self.command, self.path, dict(self.headers)))
         self.server.answer(self)
 
+    def do_POST(self):
+        length = int(self.headers["Content-Length"])
+        self.server.bodies.append(self.rfile.read(length))
+        self.do_GET()
+
     def log_message(self, *args):
         pass
 
@@ -119,6 +131,7 @@ def device():
     """(address, server): a loopback HTTP server; set server.answer."""
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Device)
     server.seen = []
+    server.bodies = []
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     yield f"127.0.0.1:{server.server_address[1]}", server
@@ -144,6 +157,39 @@ class TestOverRealHttp:
         (_method, path, headers), = server.seen
         assert path == "/cm?cmnd=ConPort"
         assert headers["Referer"] == f"http://{address}/"
+
+    def test_in_body_sends_the_command_as_a_posted_form(self, device):
+        address, server = device
+        server.answer = lambda h: _json(h, b'{"WebPassword":"****"}')
+        reply = tasmota_request(
+            address, "WebPassword2 " + PASSWORD, web_password="old-fake-one",
+            in_body=True)
+        assert reply.status == OK
+        (method, path, headers), = server.seen
+        # Nothing of the command is in the request line.
+        assert (method, path) == ("POST", "/cm")
+        assert server.bodies == [f"cmnd=WebPassword2%20{PASSWORD}".encode()]
+        assert headers["Content-Type"] == "application/x-www-form-urlencoded"
+        assert headers["Referer"] == f"http://{address}/"
+        assert headers["Authorization"].startswith("Basic ")
+
+    @pytest.mark.parametrize("code", [301, 302, 303, 307, 308])
+    def test_a_posted_command_is_not_redirected_either(self, device, code):
+        address, server = device
+
+        def answer(handler):
+            if handler.command == "POST":
+                handler.send_response(code)
+                handler.send_header("Location", f"http://{address}/elsewhere")
+                handler.send_header("Content-Length", "0")
+                handler.end_headers()
+            else:
+                _json(handler)
+
+        server.answer = answer
+        reply = tasmota_request(address, "WebPassword2 " + PASSWORD, in_body=True)
+        assert (reply.status, reply.detail) == (HTTP_ERROR, f"HTTP {code}")
+        assert [(m, p) for m, p, _h in server.seen] == [("POST", "/cm")]
 
     @pytest.mark.parametrize("code", [301, 302, 303, 307, 308])
     def test_a_redirect_is_an_error_and_is_not_followed(self, device, code):
@@ -245,7 +291,8 @@ class TestAdapterSession:
 
     def test_password_now_set_switches_to_authenticated(self, adapter):
         session = AdapterSession(IP, PASSWORD)
-        session.command("WebPassword2 " + PASSWORD)
+        session.command("WebPassword2 " + PASSWORD, in_body=True)
+        assert adapter.urls == [f"http://{IP}/cm"]
         session.password_now_set()
         session.command("ConPort")
         assert adapter.requests[-1] == ("ConPort", True)

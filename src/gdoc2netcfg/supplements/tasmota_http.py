@@ -19,8 +19,21 @@ privileged request whose Referer does not name the device itself unless
 SetOption128 is on (``HttpCheckPriviledgedAccess``, same source), and the
 adapter firmware 0.1.1 ships with that check active.
 
-Nothing here ever puts the password in a URL, a return value, an
-exception, a ``repr`` or a log line.
+A command that SETS a password (``WebPassword2 <pw>``, ``MqttPassword2
+<pw>``) carries it as its argument. Such a command is sent with
+``in_body=True``: a POST whose ``application/x-www-form-urlencoded`` body
+holds ``cmnd=...``, so the URL is just ``/cm``. That works because the
+handler is registered for any method and reads ``Webserver->arg("cmnd")``,
+and the web server library appends a form body to the query string before
+parsing the arguments (Tasmota 16.1.0 ``xdrv_01_9_webserver.ino``; its
+pinned framework ``tasmota/arduino-esp32`` v3.3.12-3,
+``libraries/WebServer/src/Parsing.cpp``). Read from source, not yet seen
+on a device: ``configure`` checks that the adapter acknowledges the
+command, so a firmware that ignored the body would be a loud failure.
+
+So no password is ever in a URL here, nor in a return value, an
+exception, a ``repr`` or a log line of this program. What the DEVICE logs
+is another matter: see ``_push_to_adapter`` in ``tasmota_configure``.
 """
 
 from __future__ import annotations
@@ -119,6 +132,7 @@ def tasmota_request(
     *,
     web_password: str | None = None,
     timeout: float = 5.0,
+    in_body: bool = False,
 ) -> WebReply:
     """Send one command to ``http://<ip>/cm``.
 
@@ -127,9 +141,16 @@ def tasmota_request(
         command: Tasmota command string (e.g. ``"ConName"``).
         web_password: Sent as HTTP Basic credentials when not None.
         timeout: HTTP request timeout in seconds.
+        in_body: POST the command as a form body instead of putting it in
+            the URL's query. For commands whose argument is a secret.
     """
-    url = f"http://{ip}/cm?cmnd={urllib.parse.quote(command, safe='')}"
-    request = urllib.request.Request(url)
+    argument = f"cmnd={urllib.parse.quote(command, safe='')}"
+    if in_body:
+        request = urllib.request.Request(
+            f"http://{ip}/cm", data=argument.encode("ascii"), method="POST")
+        request.add_header("Content-Type", "application/x-www-form-urlencoded")
+    else:
+        request = urllib.request.Request(f"http://{ip}/cm?{argument}")
     # "http://" then the device's own address then "/": the form Tasmota's
     # referer check looks for at offset 7.
     request.add_header("Referer", f"http://{ip}/")
@@ -186,15 +207,21 @@ class AdapterSession:
     timeout: float = 5.0
     password_set: bool | None = None
 
-    def _request(self, command: str, authenticated: bool) -> WebReply:
+    def _request(
+        self, command: str, authenticated: bool, in_body: bool = False,
+    ) -> WebReply:
         return tasmota_request(
             self.ip, command,
             web_password=self.web_password if authenticated else None,
-            timeout=self.timeout,
+            timeout=self.timeout, in_body=in_body,
         )
 
-    def command(self, command: str) -> dict:
+    def command(self, command: str, *, in_body: bool = False) -> dict:
         """Run *command*; return the reply's JSON object.
+
+        Args:
+            in_body: Send the command in a POST body, not in the URL (for
+                a command that sets a password).
 
         Raises:
             TasmotaAdapterError: the adapter did not answer, answered
@@ -204,7 +231,8 @@ class AdapterSession:
                 argument (which may be the password being set).
         """
         word = command.split(" ", 1)[0]
-        reply = self._request(command, authenticated=bool(self.password_set))
+        reply = self._request(
+            command, authenticated=bool(self.password_set), in_body=in_body)
         if reply.status == AUTH_REQUIRED and not self.password_set:
             if self.web_password is None:
                 raise TasmotaAuthError(
@@ -212,7 +240,7 @@ class AdapterSession:
                     "web_secret is not set, so none can be derived"
                 )
             self.password_set = True
-            reply = self._request(command, authenticated=True)
+            reply = self._request(command, authenticated=True, in_body=in_body)
         if reply.status == AUTH_REQUIRED:
             raise TasmotaAuthError(
                 f"{self.ip} rejected the derived web password: its "

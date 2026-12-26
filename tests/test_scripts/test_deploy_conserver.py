@@ -106,6 +106,63 @@ def test_failed_syntax_check_on_first_install_removes_the_new_file(layout, monke
     assert not list(_installed(etc).parent.glob("*.gdoc2netcfg-new"))
 
 
+def _reload_fails(calls):
+    def run(argv, dry):
+        calls.append(argv)
+        if argv[0] == "systemctl":
+            raise subprocess.CalledProcessError(1, argv)
+    return run
+
+
+def test_failed_reload_puts_the_previous_file_back_and_a_rerun_recovers(
+    layout, monkeypatch, capsys,
+):
+    out, etc, calls = layout
+    _installed(etc).write_text(OLD)
+    working_run = deploy_conserver.run
+    monkeypatch.setattr(deploy_conserver, "run", _reload_fails(calls))
+
+    status, touched = deploy_conserver.deploy(out, dry=False)
+
+    assert (status, touched) == (1, [])
+    # Back to the old file: the next run sees a change and does it all again.
+    assert _installed(etc).read_text() == OLD
+    err = capsys.readouterr().err
+    assert "reload of conserver-server failed" in err
+    assert "put the previous file back" in err
+    assert calls[-1] == ["systemctl", "reload", "conserver-server"]
+    # conserver is only ever reloaded, never stopped or restarted.
+    assert all(argv[:2] in (["conserver", "-S"], ["systemctl", "reload"])
+               for argv in calls)
+
+    calls.clear()
+    monkeypatch.setattr(deploy_conserver, "run", working_run)
+    assert deploy_conserver.deploy(out, dry=False) == (0, [_installed(etc)])
+    assert _installed(etc).read_text() == NEW
+    assert calls[-1] == ["systemctl", "reload", "conserver-server"]
+
+
+def test_failed_reload_on_first_install_removes_the_new_file(layout, monkeypatch):
+    out, etc, calls = layout
+    monkeypatch.setattr(deploy_conserver, "run", _reload_fails(calls))
+
+    assert deploy_conserver.deploy(out, dry=False) == (1, [])
+    assert not _installed(etc).exists()
+
+
+def test_main_reports_a_failed_reload_and_does_not_commit(layout, monkeypatch, capsys):
+    out, etc, calls = layout
+    monkeypatch.setattr(deploy_conserver, "run", _reload_fails(calls))
+
+    def no_subprocess(argv, **kwargs):
+        raise AssertionError(f"unexpected command {argv}")
+
+    monkeypatch.setattr(deploy_conserver.subprocess, "run", no_subprocess)
+
+    assert deploy_conserver.main(["--out", str(out)]) == 1
+    assert "reload of conserver-server failed" in capsys.readouterr().err
+
+
 def test_unchanged_file_is_not_reinstalled_or_reloaded(layout):
     out, etc, calls = layout
     _installed(etc).write_text(NEW)
@@ -169,16 +226,57 @@ def test_main_commits_only_the_generated_file(layout, monkeypatch):
     ]
 
 
-def test_main_does_not_commit_when_nothing_changed(layout, monkeypatch):
+def test_main_failed_commit_is_reported_and_a_rerun_commits(
+    layout, monkeypatch, capsys,
+):
     out, etc, calls = layout
-    _installed(etc).write_text(NEW)
+    commits: list[list[str]] = []
+    results = [3, 0]
+
+    def fake_subprocess_run(argv, **kwargs):
+        commits.append(argv)
+        return subprocess.CompletedProcess(argv, results.pop(0))
+
+    monkeypatch.setattr(deploy_conserver.subprocess, "run", fake_subprocess_run)
+
+    assert deploy_conserver.main(["--out", str(out), "--version-label", "v9"]) == 3
+    captured = capsys.readouterr()
+    assert "etckeeper commit failed (exit 3)" in captured.err
+    assert "Run this target again" in captured.err
+    assert "Deployed" not in captured.out
+    assert _installed(etc).read_text() == NEW
+    reloads = calls.count(["systemctl", "reload", "conserver-server"])
+    assert reloads == 1
+
+    # The file is now unchanged, and the rerun still commits it, without
+    # installing or reloading again.
+    assert deploy_conserver.main(["--out", str(out), "--version-label", "v9"]) == 0
+    assert len(commits) == 2
+    assert commits[1][2:] == [
+        "--message", "gdoc2netcfg deploy conserver: v9", str(_installed(etc))]
+    assert calls.count(["systemctl", "reload", "conserver-server"]) == reloads
+
+
+@pytest.mark.parametrize("case", ["no-conserver", "no-include", "dry-run"])
+def test_main_commits_nothing_when_nothing_is_installed(layout, monkeypatch, case):
+    out, etc, calls = layout
+    argv = ["--out", str(out)]
+    expected = 0
+    if case == "no-conserver":
+        for path in sorted((etc / "conserver").rglob("*"), reverse=True):
+            path.rmdir() if path.is_dir() else path.unlink()
+    elif case == "no-include":
+        (etc / "conserver" / "consoles" / "all.cf").write_text(ALL_CF)
+        expected = 1
+    else:
+        argv.append("--dry-run")
 
     def no_subprocess(argv, **kwargs):
         raise AssertionError(f"unexpected command {argv}")
 
     monkeypatch.setattr(deploy_conserver.subprocess, "run", no_subprocess)
 
-    assert deploy_conserver.main(["--out", str(out)]) == 0
+    assert deploy_conserver.main(argv) == expected
 
 
 def test_main_without_permission_changes_nothing_and_exits_two(layout, monkeypatch, capsys):

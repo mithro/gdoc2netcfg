@@ -17,9 +17,18 @@ hand-written and is only ever read here:
     -S`) against the whole live config BEFORE the reload. If the check
     fails the previous file is put back (or the new one removed), so a
     later restart of conserver cannot trip over it.
+  * conserver is only ever reloaded (`systemctl reload`), never stopped or
+    restarted: attached consoles stay attached. If the reload fails, the
+    previous file is put back in the same way and the exit status is 1.
+    Because the file then differs from the generated one again, the next
+    run installs, checks and reloads from the start: no state is kept
+    anywhere to remember a reload that is still owed.
 
 Ends with a path-scoped etckeeper commit (scripts/etckeeper_commit.py) of
-that one file. Run as root (sudo make deploy-conserver). --dry-run previews.
+that one file. It is also made when the file was already up to date (a
+no-op if nothing is uncommitted), so a commit that failed last time is
+made by running the target again. A failed commit is reported and is the
+exit status. Run as root (sudo make deploy-conserver). --dry-run previews.
 """
 
 import argparse
@@ -67,6 +76,15 @@ def install(src: Path, dst: Path) -> None:
     tmp.rename(dst)
 
 
+def put_back(dst: Path, previous: bytes | None) -> str:
+    """Undo an install; returns what was done, for the message."""
+    if previous is None:
+        dst.unlink()
+        return "removed the new file"
+    dst.write_bytes(previous)
+    return "put the previous file back"
+
+
 def deploy(out: Path, dry: bool) -> tuple[int, list[Path]]:
     """Returns (exit status, paths changed under /etc)."""
     src, dst = deploy_map.conserver_pair(out, ETC)
@@ -108,16 +126,25 @@ def deploy(out: Path, dry: bool) -> tuple[int, list[Path]]:
     try:
         syntax_check(dry)
     except (subprocess.CalledProcessError, FileNotFoundError) as exc:
-        if previous is None:
-            dst.unlink()
-            restored = "removed the new file"
-        else:
-            dst.write_bytes(previous)
-            restored = "put the previous file back"
+        restored = put_back(dst, previous)
         print(f"deploy_conserver: syntax check failed ({exc}); {restored}. "
               f"{SERVICE} was NOT reloaded.", file=sys.stderr)
         return 1, []
-    run(["systemctl", "reload", SERVICE], dry)
+    try:
+        run(["systemctl", "reload", SERVICE], dry)
+    except (subprocess.CalledProcessError, FileNotFoundError) as exc:
+        # Leaving the new file in place would make the next run see
+        # "unchanged" and never reload. With the old file back, the next
+        # run does the whole install again.
+        restored = put_back(dst, previous)
+        print(
+            f"deploy_conserver: reload of {SERVICE} failed ({exc}); "
+            f"{restored}, so running this target again retries the whole "
+            f"deploy. {SERVICE} was not stopped: check it with "
+            f"`systemctl status {SERVICE}`.",
+            file=sys.stderr,
+        )
+        return 1, []
     return 0, [dst]
 
 
@@ -137,18 +164,34 @@ def main(argv=None) -> int:
               f"({exc.strerror}) — run as root. Nothing was changed.",
               file=sys.stderr)
         return 2
-    if status != 0 or not touched:
+    if status != 0:
         return status
+    if args.dry_run:
+        if touched:
+            print(f"Deployed {touched[0]}. Attach with: console <name>")
+        return 0
 
-    if not args.dry_run:
-        r = subprocess.run(
-            [sys.executable, str(Path(__file__).parent / "etckeeper_commit.py"),
-             "--message",
-             f"gdoc2netcfg deploy conserver: {args.version_label}",
-             *[str(p) for p in touched]])
-        if r.returncode != 0:
-            return r.returncode
-    print(f"Deployed {touched[0]}. Attach with: console <name>")
+    # Commit also when the file was already up to date: if the commit
+    # failed last time, this run sees "unchanged", and the commit is still
+    # owed. etckeeper_commit.py does nothing when nothing is uncommitted.
+    installed = deploy_map.conserver_pair(Path(args.out), ETC)[1]
+    if not touched and not installed.is_file():
+        return 0  # a host without conserver: nothing is installed here
+    r = subprocess.run(
+        [sys.executable, str(Path(__file__).parent / "etckeeper_commit.py"),
+         "--message",
+         f"gdoc2netcfg deploy conserver: {args.version_label}",
+         str(installed)])
+    if r.returncode != 0:
+        print(
+            f"deploy_conserver: {installed} is installed and in use, but "
+            f"the etckeeper commit failed (exit {r.returncode}). Run this "
+            "target again to commit it.",
+            file=sys.stderr,
+        )
+        return r.returncode
+    if touched:
+        print(f"Deployed {touched[0]}. Attach with: console <name>")
     return 0
 
 

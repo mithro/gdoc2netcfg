@@ -2492,12 +2492,18 @@ def cmd_tasmota_configure(args: argparse.Namespace) -> int:
 
     from gdoc2netcfg.derivations.console_adapters import is_console_adapter
     from gdoc2netcfg.supplements.tasmota_configure import (
-        adapter_web_password,
+        TargetResolutionError,
         configure_all_tasmota_devices,
         configure_tasmota_device,
-        resolve_console_target,
-        resolve_syslog_target,
+        resolve_targets,
     )
+
+    def unresolved(exc: TargetResolutionError) -> int:
+        # console_host / syslog_host missing from the inventory or with no
+        # leg on a device's VLAN, or a bad Syslog Level cell: all found
+        # before the first device is talked to.
+        print(f"Error: {exc}\nnothing was sent to any device.", file=sys.stderr)
+        return 1
 
     hosts = _tasmota_hosts(config)
 
@@ -2527,11 +2533,14 @@ def cmd_tasmota_configure(args: argparse.Namespace) -> int:
                 h.tasmota_data.device_name if h.tasmota_data else h.hostname
             ),
         )
-        success, fail = configure_all_tasmota_devices(
-            tasmota_hosts, config.homeassistant.mqtt, config.tasmota,
-            config.site, hosts,
-            dry_run=dry_run, verbose=True, force=force,
-        )
+        try:
+            success, fail = configure_all_tasmota_devices(
+                tasmota_hosts, config.homeassistant.mqtt, config.tasmota,
+                config.site, hosts,
+                dry_run=dry_run, verbose=True, force=force,
+            )
+        except TargetResolutionError as exc:
+            return unresolved(exc)
         print(f"\n{success} succeeded, {fail} failed.")
         return 1 if fail > 0 else 0
     else:
@@ -2550,18 +2559,15 @@ def cmd_tasmota_configure(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 1
-        syslog = None
-        console = None
-        if target.tasmota_data.ip:
-            syslog = resolve_syslog_target(
-                target, hosts, config.site, config.tasmota)
-            console = resolve_console_target(
-                target, hosts, config.site, config.tasmota)
+        try:
+            resolved = resolve_targets(
+                [target], hosts, config.site, config.tasmota)[target.hostname]
+        except TargetResolutionError as exc:
+            return unresolved(exc)
         ok = configure_tasmota_device(
             target, config.homeassistant.mqtt, config.tasmota,
-            dry_run=dry_run, verbose=True, force=force, syslog=syslog,
-            console=console,
-            web_password=adapter_web_password(target, config.tasmota),
+            dry_run=dry_run, verbose=True, force=force, syslog=resolved.syslog,
+            console=resolved.console, web_password=resolved.web_password,
         )
         return 0 if ok else 1
 

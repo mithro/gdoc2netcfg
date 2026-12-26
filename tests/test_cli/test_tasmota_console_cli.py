@@ -185,6 +185,24 @@ class TestConfigureCli:
         assert "[tasmota] web_secret must be high-entropy" in capsys.readouterr().err
         assert device.requests == []
 
+    @pytest.mark.parametrize("configure_all", [False, True])
+    @pytest.mark.parametrize("console_host, complaint", [
+        ("nope", "[tasmota] console_host 'nope' not found in the inventory"),
+        ("desktop", "[tasmota] console_host 'desktop' has no interface"),
+    ])
+    def test_unresolvable_console_host_is_a_clear_error_not_a_traceback(
+        self, scanned, capsys, configure_all, console_host, complaint,
+    ):
+        _config_unused, hosts, device = scanned
+        rc = _configure(
+            _config(console_host=console_host), hosts,
+            host=None if configure_all else ADAPTER, configure_all=configure_all)
+        assert rc == 1
+        err = capsys.readouterr().err
+        assert "Error: " in err and complaint in err
+        assert "nothing was sent to any device" in err
+        assert device.requests == []
+
     def test_site_without_adapters_needs_no_web_secret(self, monkeypatch, capsys):
         iot = fx.IOT_HEADER + "au-plug-1,02:00:00:00:5a:32,10.X.90.50,,roam,\n"
         hosts = fx.hosts("welland", iot)

@@ -321,6 +321,79 @@ def resolve_console_target(
     )
 
 
+class TargetResolutionError(ValueError):
+    """Some device's syslog or console target does not resolve.
+
+    Raised by ``resolve_targets`` before any device is touched; the
+    message lists every problem and is safe to print.
+    """
+
+
+@dataclass(frozen=True)
+class DeviceTargets:
+    """What ``configure_tasmota_device`` needs resolved for one device.
+
+    Attributes:
+        syslog: Remote-syslog target, or None when disabled.
+        console: Console settings of a console adapter, else None.
+        web_password: The adapter's derived WebPassword to answer a 401
+            with when *console* is None. Never shown.
+    """
+
+    syslog: SyslogTarget | None = None
+    console: ConsoleTarget | None = None
+    web_password: str | None = dataclasses.field(default=None, repr=False)
+
+
+def resolve_targets(
+    hosts: list[Host],
+    all_hosts: list[Host],
+    site: Site,
+    tasmota_config: TasmotaConfig,
+) -> dict[str, DeviceTargets]:
+    """Resolve the targets of every host in *hosts*, by hostname.
+
+    Done for all of them before the first device is talked to: a
+    ``console_host`` or ``syslog_host`` that is missing from the inventory
+    or has no leg on a device's VLAN, or a bad ``Syslog Level`` cell, is a
+    configuration error, and finding it halfway through would leave some
+    devices configured and the rest not.
+
+    A console adapter the last scan found away from its sheet address
+    gets empty targets here: ``configure_tasmota_device`` refuses that one
+    host itself (``adapter_address``), which must not stop the others.
+
+    Raises:
+        TargetResolutionError: listing each distinct problem once.
+    """
+    targets: dict[str, DeviceTargets] = {}
+    problems: list[str] = []
+    for host in hosts:
+        try:
+            web = adapter_web_password(host, tasmota_config)
+            if host.tasmota_data is None or not host.tasmota_data.ip:
+                targets[host.hostname] = DeviceTargets(web_password=web)
+                continue
+            if is_console_adapter(host):
+                try:
+                    adapter_address(host)
+                except ValueError:
+                    targets[host.hostname] = DeviceTargets(web_password=web)
+                    continue
+            targets[host.hostname] = DeviceTargets(
+                syslog=resolve_syslog_target(
+                    host, all_hosts, site, tasmota_config),
+                console=resolve_console_target(
+                    host, all_hosts, site, tasmota_config),
+                web_password=web,
+            )
+        except ValueError as exc:
+            problems.append(str(exc))
+    if problems:
+        raise TargetResolutionError("\n".join(dict.fromkeys(problems)))
+    return targets
+
+
 def console_desired_config(console: ConsoleTarget) -> dict[str, str]:
     """The console settings an adapter should have, by command name."""
     return {
@@ -936,20 +1009,20 @@ def configure_all_tasmota_devices(
 
     Returns:
         (success_count, fail_count) tuple.
+
+    Raises:
+        TargetResolutionError: a target does not resolve. Raised before
+            the first device is touched.
     """
+    targets = resolve_targets(hosts, all_hosts, site, tasmota_config)
     success = 0
     fail = 0
     for host in hosts:
-        syslog = None
-        console = None
-        if host.tasmota_data is not None and host.tasmota_data.ip:
-            syslog = resolve_syslog_target(host, all_hosts, site, tasmota_config)
-            console = resolve_console_target(
-                host, all_hosts, site, tasmota_config)
+        target = targets[host.hostname]
         ok = configure_tasmota_device(
             host, mqtt_config, tasmota_config, dry_run=dry_run, verbose=verbose,
-            force=force, syslog=syslog, console=console,
-            web_password=adapter_web_password(host, tasmota_config),
+            force=force, syslog=target.syslog, console=target.console,
+            web_password=target.web_password,
         )
         if ok:
             success += 1

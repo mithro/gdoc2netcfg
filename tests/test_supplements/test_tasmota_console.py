@@ -14,6 +14,7 @@ from gdoc2netcfg.supplements import tasmota_configure
 from gdoc2netcfg.supplements.tasmota import enrich_hosts_with_tasmota, scan_tasmota
 from gdoc2netcfg.supplements.tasmota_configure import (
     ConsoleTarget,
+    TargetResolutionError,
     adapter_web_password,
     compute_console_drift,
     configure_all_tasmota_devices,
@@ -23,6 +24,7 @@ from gdoc2netcfg.supplements.tasmota_configure import (
     read_console_settings,
     resolve_console_target,
     resolve_syslog_target,
+    resolve_targets,
 )
 from gdoc2netcfg.supplements.tasmota_http import AdapterSession, TasmotaAdapterError
 from tests import console_adapters_fixture as fx
@@ -641,3 +643,58 @@ class TestConfigureAll:
         assert "MqttPassword" in words
         assert not any(w.startswith(("Con", "WebPassword")) or w.endswith("2")
                        for w in words)
+
+    @pytest.mark.parametrize("console_host, complaint", [
+        ("nope", "console_host 'nope' not found in the inventory"),
+        ("desktop", "console_host 'desktop' has no interface"),
+    ])
+    def test_unresolvable_console_host_stops_before_any_device_is_touched(
+        self, rig, monkeypatch, console_host, complaint,
+    ):
+        plug = fx.by_hostname(rig.hosts, "au-plug-1.iot")
+        enrich_hosts_with_tasmota(rig.hosts, {
+            ADAPTER: {"ip": "10.1.90.41", "mac": rig.device.mac, "mqtt_count": 1},
+            "au-plug-1.iot": {"ip": "10.1.90.50", "mac": "02:00:00:00:5A:32",
+                              "mqtt_count": 1},
+        })
+        plug_commands = []
+        monkeypatch.setattr(
+            tasmota_configure, "_send_tasmota_command",
+            lambda ip, command, timeout=5.0: plug_commands.append(command) or {})
+
+        # The plug sorts first and resolves fine; the adapter does not.
+        with pytest.raises(TargetResolutionError, match=complaint):
+            configure_all_tasmota_devices(
+                [plug, rig.host], MQTT, _config(console_host=console_host),
+                rig.site, rig.hosts)
+
+        assert plug_commands == []
+        assert rig.device.requests == []
+
+    def test_every_unresolvable_device_is_named_once(self, rig):
+        rig.host.extra["Syslog Level"] = "9"
+        with pytest.raises(TargetResolutionError) as exc:
+            resolve_targets(
+                [rig.host, rig.host], rig.hosts, rig.site, _config())
+        assert str(exc.value).count("invalid 'Syslog Level' value '9'") == 1
+
+    def test_adapter_at_a_wrong_address_fails_alone_not_the_whole_run(
+        self, rig, monkeypatch, capsys,
+    ):
+        plug = fx.by_hostname(rig.hosts, "au-plug-1.iot")
+        enrich_hosts_with_tasmota(rig.hosts, {
+            # An address on no VLAN this site has: resolving a console
+            # server for it would fail, were it tried.
+            ADAPTER: {"ip": "192.0.2.7", "mac": rig.device.mac, "mqtt_count": 1},
+            "au-plug-1.iot": {"ip": "10.1.90.50", "mac": "02:00:00:00:5A:32",
+                              "mqtt_count": 1},
+        })
+        monkeypatch.setattr(
+            tasmota_configure, "_send_tasmota_command",
+            lambda ip, command, timeout=5.0: {})
+
+        assert configure_all_tasmota_devices(
+            [rig.host, plug], MQTT, _config(), rig.site, rig.hosts) == (1, 1)
+
+        assert "192.0.2.7" in capsys.readouterr().err
+        assert rig.device.urls == []

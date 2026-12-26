@@ -19,8 +19,17 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from gdoc2netcfg.derivations.console_adapters import is_console_adapter
+from gdoc2netcfg.derivations.mqtt_credentials import web_password
 from gdoc2netcfg.models.addressing import MACAddress
 from gdoc2netcfg.models.host import TasmotaData
+from gdoc2netcfg.supplements.tasmota_http import (
+    AUTH_REQUIRED,
+    UNREACHABLE,
+    AdapterSession,
+    TasmotaAdapterError,
+    tasmota_request,
+)
 from gdoc2netcfg.utils.controls import parse_controls_cell
 
 if TYPE_CHECKING:
@@ -35,7 +44,9 @@ class TasmotaDiscrepancy:
     """A mismatch between the network and the golden spreadsheet.
 
     kind is one of: "unknown_device", "ip_mismatch", "duplicate_sheet_mac",
-    "duplicate_network_mac", "unidentifiable".
+    "duplicate_network_mac", "unidentifiable", "adapter_unreadable" (a
+    console adapter answered but could not be read: it wants a web password
+    that is not configured or does not match).
     """
 
     kind: str
@@ -89,6 +100,49 @@ def _fetch_tasmota_status(ip: str, timeout: float = 3.0) -> dict | None:
             file=sys.stderr,
         )
         return None
+
+
+def _fetch_adapter_status(
+    ip: str, password: str | None, timeout: float = 3.0,
+) -> tuple[dict | None, str]:
+    """Fetch Status 0 from a console adapter, with its web password if asked.
+
+    Console adapters are the only devices given a WebPassword, and Tasmota
+    answers 401 without it. The adapter is asked without a password first
+    (it works before the password is set) and with the derived one on 401.
+    Requests carry the Referer the adapter firmware insists on.
+
+    Args:
+        ip: The adapter's sheet IPv4 address. The password is only ever
+            sent to this address, never to a device found by the sweep.
+        password: The derived WebPassword, or None when no ``web_secret``
+            is configured.
+        timeout: HTTP request timeout in seconds.
+
+    Returns:
+        (status, "") on success; (None, "") when the adapter did not
+        answer at all (offline, like any other device); (None, reason)
+        when it answered but could not be read, which the caller reports.
+    """
+    # Tell "offline" from "refused" first: only the latter is an error.
+    probe = tasmota_request(ip, "Status 0", timeout=timeout)
+    if probe.status == UNREACHABLE:
+        return None, ""
+    if probe.status != AUTH_REQUIRED:
+        if probe.data is None:
+            return None, f"adapter at {ip} answered Status 0 badly ({probe.detail})"
+        return probe.data, ""
+    if password is None:
+        return None, (
+            f"adapter at {ip} asks for a web password, but [tasmota] "
+            "web_secret is not set, so none can be derived"
+        )
+    # It has just asked for the password: send it straight away.
+    session = AdapterSession(ip, password, timeout=timeout, password_set=True)
+    try:
+        return session.command("Status 0"), ""
+    except TasmotaAdapterError as exc:
+        return None, str(exc)
 
 
 def _parse_tasmota_status(data: dict) -> dict:
@@ -193,6 +247,7 @@ def scan_tasmota(
     site: Site,
     *,
     verbose: bool = False,
+    web_secret: str = "",
 ) -> TasmotaScanResult:
     """Scan the IoT VLAN and identify devices by their spreadsheet MAC.
 
@@ -203,6 +258,13 @@ def scan_tasmota(
     from *baseline* (offline hosts keep last-known data) if still in the
     sheet.  Discrepancies (unknown devices, IP mismatches, duplicate MACs,
     unidentifiable devices) are collected, not hidden.
+
+    Console adapters (``Console Of`` rows) may have a WebPassword; they are
+    probed at their sheet IP with the password derived from *web_secret*
+    when they ask for one.  An adapter that answers but cannot be read is an
+    ``adapter_unreadable`` discrepancy, never a silent miss.  The sweep
+    stays unauthenticated: a derived password is not offered to whatever
+    device happens to hold an address.
 
     Returns a TasmotaScanResult(data, discrepancies).  The caller persists
     ``data`` and tombstones whatever is absent from it.
@@ -215,6 +277,7 @@ def scan_tasmota(
     valid_known: set[str] = set()
     host_by_name: dict[str, Host] = {}
     known_ips: list[str] = []
+    adapters: dict[str, Host] = {}  # sheet IP -> console adapter
     for host in hosts:
         if host.sheet_type != "IoT":
             continue
@@ -222,6 +285,8 @@ def scan_tasmota(
         host_by_name[host.hostname] = host
         if host.first_ipv4 is not None:
             known_ips.append(str(host.first_ipv4))
+            if is_console_adapter(host):
+                adapters[str(host.first_ipv4)] = host
         for mac in host.all_macs:
             key = str(mac)
             existing = mac_to_host.get(key)
@@ -241,12 +306,31 @@ def scan_tasmota(
         print(f"Probing {len(known_ips)} known IoT IP(s)...", file=sys.stderr)
     with ThreadPoolExecutor(max_workers=32) as pool:
         futures: dict[str, Future[dict | None]] = {
-            ip: pool.submit(_fetch_tasmota_status, ip, 3.0) for ip in known_ips
+            ip: pool.submit(_fetch_tasmota_status, ip, 3.0)
+            for ip in known_ips if ip not in adapters
+        }
+        adapter_futures: dict[str, Future[tuple[dict | None, str]]] = {
+            ip: pool.submit(
+                _fetch_adapter_status, ip,
+                web_password(web_secret, host) if web_secret else None, 3.0,
+            )
+            for ip, host in adapters.items()
         }
         for ip, future in futures.items():
             raw = future.result()
             if raw is not None:
                 found[ip] = _parse_tasmota_status(raw)
+        for ip, adapter_future in adapter_futures.items():
+            raw, problem = adapter_future.result()
+            if raw is not None:
+                found[ip] = _parse_tasmota_status(raw)
+            elif problem:
+                host = adapters[ip]
+                discrepancies.append(TasmotaDiscrepancy(
+                    kind="adapter_unreadable",
+                    mac=str(host.all_macs[0]) if host.all_macs else "",
+                    ip=ip, hostname=host.hostname, detail=problem,
+                ))
 
     iot_prefix = site.ip_prefix_for_vlan("iot")
     if iot_prefix is not None:

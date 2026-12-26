@@ -10,18 +10,35 @@ the supplement pattern where supplements are read-only.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from gdoc2netcfg.derivations.mqtt_credentials import password, username
+from gdoc2netcfg.derivations.console_adapters import (
+    console_adapter_for,
+    is_console_adapter,
+)
+from gdoc2netcfg.derivations.mqtt_credentials import (
+    password,
+    require_strong_secret,
+    username,
+    web_password,
+)
 from gdoc2netcfg.derivations.tasmota_credentials import PREFIX
 from gdoc2netcfg.derivations.vlan import ip_to_vlan_id
 from gdoc2netcfg.models.addressing import IPv4Address
+from gdoc2netcfg.supplements.tasmota_http import (
+    AdapterSession,
+    TasmotaAdapterError,
+    TasmotaAuthError,
+    reply_value,
+)
 
 if TYPE_CHECKING:
     from gdoc2netcfg.config import MqttBrokerConfig, TasmotaConfig
@@ -79,6 +96,62 @@ def _syslog_level(host: Host, tasmota_config: TasmotaConfig) -> int:
     return int(raw)
 
 
+def _sink_ipv4_on_device_vlan(
+    host: Host,
+    all_hosts: list[Host],
+    site: Site,
+    name: str,
+    key: str,
+    purpose: str,
+) -> str:
+    """IPv4 of the host called *name* on the VLAN *host*'s Tasmota IP is on.
+
+    Shared by the syslog sink (``LogHost``) and the console server
+    (``ConAllow``): both are a router leg the device reaches, or is reached
+    from, on its own network. Inventory data only, never live DNS.
+
+    Args:
+        name: Inventory hostname or machine name, from ``[tasmota] <key>``.
+        key: The toml key, for error messages.
+        purpose: What is being resolved (``"a syslog target"``).
+
+    Raises:
+        ValueError: if the device has no Tasmota IP, the IP maps to no
+            VLAN, *name* is not in the inventory, or it has no interface
+            with an IPv4 address on the device's VLAN.
+    """
+    if host.tasmota_data is None or not host.tasmota_data.ip:
+        raise ValueError(
+            f"{host.hostname}: no Tasmota IP to resolve {purpose} for"
+        )
+    device_ip = IPv4Address(host.tasmota_data.ip)
+    vlan_id = ip_to_vlan_id(device_ip, site)
+    if vlan_id is None:
+        raise ValueError(
+            f"{host.hostname}: Tasmota IP {device_ip} maps to no known VLAN"
+        )
+    sink = next(
+        (h for h in all_hosts if name in (h.hostname, h.machine_name)), None,
+    )
+    if sink is None:
+        raise ValueError(
+            f"[tasmota] {key} {name!r} not found in the inventory"
+        )
+    for iface in sink.interfaces:
+        if iface.vlan_id != vlan_id:
+            continue
+        ipv4 = next(
+            (ip for ip in iface.ip_addresses if isinstance(ip, IPv4Address)),
+            None,
+        )
+        if ipv4 is not None:
+            return str(ipv4)
+    raise ValueError(
+        f"[tasmota] {key} {name!r} has no interface with an IPv4 "
+        f"address on VLAN {vlan_id} (device {host.hostname} @ {device_ip})"
+    )
+
+
 def resolve_syslog_target(
     host: Host,
     all_hosts: list[Host],
@@ -102,42 +175,219 @@ def resolve_syslog_target(
     """
     if not tasmota_config.syslog_host:
         return None
-    if host.tasmota_data is None or not host.tasmota_data.ip:
-        raise ValueError(
-            f"{host.hostname}: no Tasmota IP to resolve a syslog target for"
-        )
-    device_ip = IPv4Address(host.tasmota_data.ip)
-    vlan_id = ip_to_vlan_id(device_ip, site)
-    if vlan_id is None:
-        raise ValueError(
-            f"{host.hostname}: Tasmota IP {device_ip} maps to no known VLAN"
-        )
-    name = tasmota_config.syslog_host
-    sink = next(
-        (h for h in all_hosts if name in (h.hostname, h.machine_name)), None,
+    return SyslogTarget(
+        ip=_sink_ipv4_on_device_vlan(
+            host, all_hosts, site, tasmota_config.syslog_host,
+            "syslog_host", "a syslog target",
+        ),
+        port=tasmota_config.syslog_port,
+        level=_syslog_level(host, tasmota_config),
     )
-    if sink is None:
-        raise ValueError(
-            f"[tasmota] syslog_host {name!r} not found in the inventory"
-        )
-    for iface in sink.interfaces:
-        if iface.vlan_id != vlan_id:
-            continue
-        ipv4 = next(
-            (ip for ip in iface.ip_addresses if isinstance(ip, IPv4Address)),
-            None,
-        )
-        if ipv4 is None:
-            continue
-        return SyslogTarget(
-            ip=str(ipv4),
-            port=tasmota_config.syslog_port,
-            level=_syslog_level(host, tasmota_config),
-        )
-    raise ValueError(
-        f"[tasmota] syslog_host {name!r} has no interface with an IPv4 "
-        f"address on VLAN {vlan_id} (device {host.hostname} @ {device_ip})"
+
+
+# The adapter's console port and protocol (1 = telnet): what the conserver
+# generator's default block connects with.
+_CONSOLE_PORT = 4001
+_CONSOLE_PROTOCOL = 1
+
+# Console settings in the order they are read, compared and pushed.
+_CONSOLE_FIELDS = ("ConName", "ConAllow", "ConPort", "ConProtocol", "ConSyslog")
+
+# Drift entry for the web password. Its value is never in a ConfigDrift:
+# the entry only says that one will be set.
+_WEB_PASSWORD_FIELD = "WebPassword"
+_WEB_PASSWORD_NOT_SET = "(not set)"
+_WEB_PASSWORD_DERIVED = "(derived)"
+
+# Commands after which Tasmota restarts (restart_flag = 2 in the source of
+# 16.1.0). A setting that arrives in the last moment before the restart can
+# be lost, so for adapters these go last, passwords first among them, and
+# the result is read back once the adapter has returned.
+_RESTARTING_FIELDS = (
+    "MqttPassword", "MqttUser", "MqttHost", "MqttPort", "Topic", "Hostname",
+)
+
+# Passwords are set with the index-2 form (WebPassword2, MqttPassword2): it
+# answers with asterisks, where the plain form answers with the password,
+# and that answer is also logged by the device (and so sent to syslog).
+_MASKED_FIELDS = frozenset({"MqttPassword", _WEB_PASSWORD_FIELD})
+
+# How long an adapter may take to come back after a restart.
+_RESTART_SETTLE_SECONDS = 5.0
+_RESTART_WAIT_SECONDS = 60.0
+_RESTART_POLL_SECONDS = 2.0
+
+
+@dataclass(frozen=True)
+class ConsoleTarget:
+    """Resolved console settings for one adapter.
+
+    Attributes:
+        name: Console name, the wired machine's name (pushed as ConName).
+        allow_ip: The console server's IPv4 on the adapter's VLAN, the
+            only address allowed to connect (pushed as ConAllow).
+        web_password: The adapter's derived WebPassword. Never shown.
+    """
+
+    name: str
+    allow_ip: str
+    web_password: str = dataclasses.field(repr=False)
+
+
+def adapter_web_password(
+    host: Host, tasmota_config: TasmotaConfig,
+) -> str | None:
+    """The WebPassword to offer *host* when it asks for one.
+
+    None for a host that is no console adapter (no other device is given
+    a WebPassword), and for an adapter while ``[tasmota] web_secret`` is
+    empty.
+
+    Raises:
+        ValueError: ``web_secret`` is set but too weak to derive from.
+    """
+    if not is_console_adapter(host) or not tasmota_config.web_secret:
+        return None
+    require_strong_secret(tasmota_config.web_secret, "web_secret")
+    return web_password(tasmota_config.web_secret, host)
+
+
+def resolve_console_target(
+    host: Host,
+    all_hosts: list[Host],
+    site: Site,
+    tasmota_config: TasmotaConfig,
+) -> ConsoleTarget | None:
+    """Resolve the console settings for *host*, if it is a console adapter.
+
+    conserver runs on the site router, so the adapter sees its connection
+    from the router's address on the adapter's own VLAN. ``[tasmota]
+    console_host`` names that host; like the syslog sink it is resolved
+    from inventory data, never DNS.
+
+    Returns:
+        None when *host* is not a console adapter, or console
+        configuration is disabled (empty console_host).
+
+    Raises:
+        ValueError: ``web_secret`` is missing or weak, the wired machine
+            does not resolve, or the console server has no address on the
+            adapter's VLAN.
+    """
+    if not is_console_adapter(host) or not tasmota_config.console_host:
+        return None
+    require_strong_secret(tasmota_config.web_secret, "web_secret")
+    entry = console_adapter_for(host, all_hosts)
+    assert entry is not None
+    return ConsoleTarget(
+        name=entry.name,
+        allow_ip=_sink_ipv4_on_device_vlan(
+            host, all_hosts, site, tasmota_config.console_host,
+            "console_host", "a console server address",
+        ),
+        web_password=web_password(tasmota_config.web_secret, host),
     )
+
+
+def console_desired_config(console: ConsoleTarget) -> dict[str, str]:
+    """The console settings an adapter should have, by command name."""
+    return {
+        "ConName": console.name,
+        "ConAllow": console.allow_ip,
+        "ConPort": str(_CONSOLE_PORT),
+        "ConProtocol": str(_CONSOLE_PROTOCOL),
+        "ConSyslog": "1",
+    }
+
+
+def parse_conconfig(reply: dict) -> dict[str, str] | None:
+    """Console settings from a ``ConConfig`` reply, or None if unusable.
+
+    UNVERIFIED FORMAT. ``ConConfig`` is announced for adapter firmware
+    0.1.2 and was not in the firmware repository when this was written.
+    The shape assumed here follows the settings object the 0.1.1 driver
+    saves: ``{"ConConfig":{"Port":4001,"Allow":"...","Protocol":1,
+    "Syslog":1,"Name":"..."}}``, with or without a ``Con`` prefix on the
+    inner keys. Anything else returns None and the caller reads each
+    setting with its own command, whose reply format is known. Correct
+    this one function when the real format is.
+    """
+    inner = None
+    for key, value in reply.items():
+        if key.lower() == "conconfig":
+            inner = value
+    if not isinstance(inner, dict):
+        return None
+    by_key = {str(k).lower(): v for k, v in inner.items()}
+    settings: dict[str, str] = {}
+    for command in _CONSOLE_FIELDS:
+        short = command[len("Con"):].lower()
+        if command.lower() in by_key:
+            value = by_key[command.lower()]
+        elif short in by_key:
+            value = by_key[short]
+        else:
+            return None
+        if isinstance(value, bool) or not isinstance(value, (str, int)):
+            return None
+        settings[command] = str(value)
+    # The per-setting commands report an empty allow list as "none".
+    if settings["ConAllow"] == "":
+        settings["ConAllow"] = "none"
+    return settings
+
+
+def read_console_settings(session: AdapterSession) -> dict[str, str]:
+    """Read an adapter's current console settings, live.
+
+    The cached Status 0 scan does not carry them. ``ConConfig`` (firmware
+    0.1.2) returns them in one answer; when it is absent or its reply is
+    not understood, each setting is read with its own command.
+
+    Raises:
+        TasmotaAdapterError: the adapter cannot be reached or
+            authenticated to, or does not know a console command (it is
+            not running the console-bridge firmware).
+    """
+    settings = parse_conconfig(session.command("ConConfig"))
+    if settings is not None:
+        return settings
+    settings = {}
+    for command in _CONSOLE_FIELDS:
+        value = reply_value(session.command(command), command)
+        if value is None:
+            raise TasmotaAdapterError(
+                f"{session.ip} does not answer {command}: is it running "
+                "the console-bridge firmware?"
+            )
+        settings[command] = value
+    return settings
+
+
+def compute_console_drift(
+    console: ConsoleTarget, current: dict[str, str], password_set: bool,
+) -> list[ConfigDrift]:
+    """Console settings (and the web password) that need pushing.
+
+    Args:
+        console: Desired settings.
+        current: Live settings from ``read_console_settings``.
+        password_set: Whether the adapter already enforces the derived
+            WebPassword (it cannot be read back; this is known from
+            whether the adapter asked for it).
+    """
+    drifts = [
+        ConfigDrift(field=name, current=current[name], desired=value)
+        for name, value in console_desired_config(console).items()
+        if current[name] != value
+    ]
+    if not password_set:
+        drifts.append(ConfigDrift(
+            field=_WEB_PASSWORD_FIELD,
+            current=_WEB_PASSWORD_NOT_SET,
+            desired=_WEB_PASSWORD_DERIVED,
+        ))
+    return drifts
 
 
 def compute_desired_config(
@@ -185,25 +435,29 @@ def compute_desired_config(
     return desired
 
 
+# Tasmota command -> the TasmotaData attribute (and parsed-status key)
+# that holds its current value.
+_STATUS_KEYS: dict[str, str | None] = {
+    "DeviceName": "device_name",
+    "FriendlyName1": "friendly_name",
+    "Hostname": "hostname",
+    "Topic": "mqtt_topic",
+    "MqttHost": "mqtt_host",
+    "MqttPort": "mqtt_port",
+    "MqttUser": "mqtt_user",
+    "MqttPassword": None,  # Can't be read back from device
+    "SysLog": "syslog_level",
+    "LogHost": "log_host",
+    "LogPort": "log_port",
+}
+
+
 def _get_current_value(field: str, tasmota_data) -> str:
     """Extract the current value for a Tasmota command from device data.
 
     Maps Tasmota command names to TasmotaData field values.
     """
-    field_map = {
-        "DeviceName": "device_name",
-        "FriendlyName1": "friendly_name",
-        "Hostname": "hostname",
-        "Topic": "mqtt_topic",
-        "MqttHost": "mqtt_host",
-        "MqttPort": "mqtt_port",
-        "MqttUser": "mqtt_user",
-        "MqttPassword": None,  # Can't be read back from device
-        "SysLog": "syslog_level",
-        "LogHost": "log_host",
-        "LogPort": "log_port",
-    }
-    attr = field_map.get(field)
+    attr = _STATUS_KEYS.get(field)
     if attr is None:
         return ""
     return str(getattr(tasmota_data, attr, ""))
@@ -301,10 +555,20 @@ def configure_tasmota_device(
     verbose: bool = False,
     force: bool = False,
     syslog: SyslogTarget | None = None,
+    console: ConsoleTarget | None = None,
+    web_password: str | None = None,
 ) -> bool:
     """Push desired configuration to a single Tasmota device.
 
     Computes drift, sends corrective commands, and verifies the result.
+
+    A console adapter (``Console Of`` row) is handled differently in three
+    ways, and no other device is: it is talked to through an
+    ``AdapterSession`` (Referer header, web password when it asks for
+    one); its console settings are read LIVE, also under ``dry_run``,
+    because the cached scan does not carry them (reads only: a dry run
+    still changes nothing, and says so truthfully or fails); and its
+    pushes are ordered and read back (see ``_push_to_adapter``).
 
     Args:
         host: Host with tasmota_data attached.
@@ -316,6 +580,10 @@ def configure_tasmota_device(
             (e.g. Topic rename on an HA-connected device).
         syslog: Resolved remote-syslog target for this device, or None
             when disabled.
+        console: Resolved console settings for a console adapter, or None
+            (not an adapter, or console configuration disabled).
+        web_password: The adapter's derived WebPassword when *console* is
+            None but the adapter may already have one set.
 
     Returns:
         True if all changes were applied (or no changes needed).
@@ -332,6 +600,23 @@ def configure_tasmota_device(
         return False
 
     drifts = compute_drift(host, mqtt_config, tasmota_config, syslog)
+
+    session: AdapterSession | None = None
+    if is_console_adapter(host):
+        session = AdapterSession(
+            ip, console.web_password if console is not None else web_password,
+        )
+        if console is not None:
+            try:
+                current = read_console_settings(session)
+            except TasmotaAdapterError as exc:
+                # Always printed: an adapter that cannot be read is never
+                # reported as "no drift", with or without --dry-run.
+                print(f"  {host.hostname} ({ip}): ERROR: {exc}", file=sys.stderr)
+                return False
+            drifts += compute_console_drift(
+                console, current, bool(session.password_set),
+            )
 
     # MqttCount == 0 means the device has never connected to the MQTT
     # broker since boot.  This is a diagnostic signal — likely the
@@ -402,6 +687,11 @@ def configure_tasmota_device(
         fields_to_push["MqttUser"] = desired["MqttUser"]
         fields_to_push["MqttPassword"] = desired["MqttPassword"]
 
+    if session is not None:
+        return _push_to_adapter(
+            host, session, fields_to_push, console, verbose=verbose,
+        )
+
     for field, value in fields_to_push.items():
         # Mask credentials in log output
         if field == "MqttPassword":
@@ -417,6 +707,136 @@ def configure_tasmota_device(
         elif verbose:
             print(f"    Applied: {log_display}", file=sys.stderr)
 
+    return all_ok
+
+
+def _wait_for_adapter(session: AdapterSession) -> dict:
+    """Status 0 from an adapter once it is back from a restart.
+
+    Raises:
+        TasmotaAdapterError: it did not come back in time, or came back
+            refusing the derived password.
+    """
+    # Let the restart begin: an answer from before it proves nothing.
+    time.sleep(_RESTART_SETTLE_SECONDS)
+    waited = _RESTART_SETTLE_SECONDS
+    while True:
+        try:
+            return session.command("Status 0")
+        except TasmotaAuthError:
+            raise  # waiting cannot fix a refused password
+        except TasmotaAdapterError:
+            if waited >= _RESTART_WAIT_SECONDS:
+                raise
+        time.sleep(_RESTART_POLL_SECONDS)
+        waited += _RESTART_POLL_SECONDS
+
+
+def _push_to_adapter(
+    host: Host,
+    session: AdapterSession,
+    fields: dict[str, str],
+    console: ConsoleTarget | None,
+    *,
+    verbose: bool,
+) -> bool:
+    """Push *fields* to a console adapter, in a safe order, and verify.
+
+    1. Settings that do not restart the adapter. A console setting's
+       answer must echo the value sent.
+    2. The web password, as ``WebPassword2`` (answers asterisks). Then it
+       is proven: a request without it must be refused and one with it
+       accepted. If that fails, nothing further is sent.
+    3. Settings that restart the adapter, the MQTT password first (as
+       ``MqttPassword2``) and Hostname last, so no password is the
+       setting that arrives in the last moment before the restart. Then
+       the adapter is waited for and the readable ones are read back.
+
+    Failures are always printed, whatever *verbose* says. A password is
+    never printed: not in a command, an answer or an error.
+    """
+    from gdoc2netcfg.supplements.tasmota import _parse_tasmota_status
+
+    def report_failure(shown: str, why: str) -> None:
+        print(f"  {host.hostname} ({session.ip}): FAILED: {shown} ({why})",
+              file=sys.stderr)
+
+    def push(name: str, value: str) -> bool:
+        masked = name in _MASKED_FIELDS
+        command = f"{name}2 {value}" if masked else f"{name} {value}"
+        shown = f"{name} ****" if masked else f"{name} {value}"
+        try:
+            reply = session.command(command)
+        except TasmotaAdapterError as exc:
+            report_failure(shown, str(exc))
+            return False
+        if name in _CONSOLE_FIELDS:
+            answered = reply_value(reply, name)
+            if answered != value:
+                report_failure(shown, f"the adapter answered {answered!r}")
+                return False
+        if verbose:
+            print(f"    Applied: {shown}", file=sys.stderr)
+        return True
+
+    all_ok = True
+    for name, value in fields.items():
+        if name in _RESTARTING_FIELDS or name == _WEB_PASSWORD_FIELD:
+            continue
+        all_ok = push(name, value) and all_ok
+
+    if _WEB_PASSWORD_FIELD in fields:
+        if console is None:
+            raise AssertionError("web password drift without a console target")
+        if not push(_WEB_PASSWORD_FIELD, console.web_password):
+            return False
+        session.password_now_set()
+        try:
+            enforced = session.requires_password()
+            session.command("Status 8")
+        except TasmotaAdapterError as exc:
+            report_failure("WebPassword ****", f"not accepted afterwards: {exc}")
+            return False
+        if not enforced:
+            report_failure(
+                "WebPassword ****",
+                "the adapter still answers without a password",
+            )
+            return False
+        if verbose:
+            print("    Verified: WebPassword is enforced", file=sys.stderr)
+
+    restarting = [name for name in _RESTARTING_FIELDS if name in fields]
+    for name in restarting:
+        all_ok = push(name, fields[name]) and all_ok
+    if not restarting:
+        return all_ok
+
+    try:
+        status = _parse_tasmota_status(_wait_for_adapter(session))
+        still_enforced = (
+            session.requires_password() if session.password_set else True
+        )
+    except TasmotaAdapterError as exc:
+        report_failure("restart", f"the adapter did not come back: {exc}")
+        return False
+    for name in restarting:
+        if name in _MASKED_FIELDS:
+            continue  # cannot be read back
+        after = str(status.get(_STATUS_KEYS[name], ""))
+        if after != fields[name]:
+            report_failure(
+                f"{name} {fields[name]}",
+                f"the adapter has {after!r} after its restart",
+            )
+            all_ok = False
+    if not still_enforced:
+        report_failure(
+            "WebPassword ****", "no longer asked for after the restart",
+        )
+        all_ok = False
+    if verbose and all_ok:
+        print("    Verified: settings held across the restart", file=sys.stderr)
     return all_ok
 
 
@@ -450,11 +870,15 @@ def configure_all_tasmota_devices(
     fail = 0
     for host in hosts:
         syslog = None
+        console = None
         if host.tasmota_data is not None and host.tasmota_data.ip:
             syslog = resolve_syslog_target(host, all_hosts, site, tasmota_config)
+            console = resolve_console_target(
+                host, all_hosts, site, tasmota_config)
         ok = configure_tasmota_device(
             host, mqtt_config, tasmota_config, dry_run=dry_run, verbose=verbose,
-            force=force, syslog=syslog,
+            force=force, syslog=syslog, console=console,
+            web_password=adapter_web_password(host, tasmota_config),
         )
         if ok:
             success += 1

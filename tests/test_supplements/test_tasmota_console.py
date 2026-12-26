@@ -1,0 +1,511 @@
+"""Console adapters through `tasmota scan` and `tasmota configure`.
+
+The adapter is `tests.fake_console_adapter.FakeAdapter`; everything above
+the HTTP call is the real code, fed by the shared sheet fixture.
+"""
+
+import pytest
+
+from gdoc2netcfg.config import MqttBrokerConfig, TasmotaConfig
+from gdoc2netcfg.derivations.mqtt_credentials import password, web_password
+from gdoc2netcfg.supplements import tasmota_configure
+from gdoc2netcfg.supplements.tasmota import enrich_hosts_with_tasmota, scan_tasmota
+from gdoc2netcfg.supplements.tasmota_configure import (
+    ConsoleTarget,
+    adapter_web_password,
+    compute_console_drift,
+    configure_all_tasmota_devices,
+    configure_tasmota_device,
+    console_desired_config,
+    parse_conconfig,
+    read_console_settings,
+    resolve_console_target,
+    resolve_syslog_target,
+)
+from gdoc2netcfg.supplements.tasmota_http import AdapterSession, TasmotaAdapterError
+from tests import console_adapters_fixture as fx
+from tests.fake_console_adapter import FakeAdapter
+
+# Obviously fake fixture secrets (never real ones).
+MQTT_SECRET = "fake-mqtt-secret-0123456789abcdef-fixture"
+WEB_SECRET = "fake-web-secret-0123456789abcdef-fixture"
+ADAPTER = "rpi5-8gb-portable-console.iot"
+MQTT = MqttBrokerConfig(host="ha.welland.mithis.com", port=1883)
+
+
+def _config(**overrides):
+    values = {
+        "mqtt_secret": MQTT_SECRET, "syslog_host": "ten64",
+        "console_host": "ten64", "web_secret": WEB_SECRET,
+    }
+    values.update(overrides)
+    return TasmotaConfig(**values)
+
+
+@pytest.fixture(autouse=True)
+def _no_other_devices(monkeypatch):
+    """Nothing but the fake adapter answers; restarts take no real time."""
+    monkeypatch.setattr(
+        "gdoc2netcfg.supplements.tasmota._fetch_tasmota_status",
+        lambda ip, timeout=3.0: None)
+    monkeypatch.setattr(
+        "gdoc2netcfg.supplements.tasmota._scan_subnet",
+        lambda *args, **kwargs: {})
+    monkeypatch.setattr(tasmota_configure.time, "sleep", lambda seconds: None)
+
+    def no_plain_http(ip, command, timeout=5.0):
+        raise AssertionError(f"unauthenticated helper used for adapter: {command}")
+
+    monkeypatch.setattr(tasmota_configure, "_send_tasmota_command", no_plain_http)
+
+
+class Rig:
+    """One site's hosts with the roaming adapter scanned in."""
+
+    def __init__(self, monkeypatch, site_name="welland", **adapter_kwargs):
+        octet = fx.SITE_OCTETS[site_name]
+        self.site = fx.site(site_name)
+        self.hosts = fx.hosts(site_name)
+        self.host = fx.by_hostname(self.hosts, ADAPTER)
+        self.device = FakeAdapter(
+            f"10.{octet}.90.41", **adapter_kwargs).install(monkeypatch)
+        self.web_password = web_password(WEB_SECRET, self.host)
+        self.rescan()
+
+    def rescan(self, web_secret=WEB_SECRET):
+        result = scan_tasmota(self.hosts, None, self.site, web_secret=web_secret)
+        enrich_hosts_with_tasmota(self.hosts, result.data)
+        self.device.requests.clear()
+        self.device.urls.clear()
+        return result
+
+    def configure(self, config=None, **kwargs):
+        config = config or _config()
+        return configure_tasmota_device(
+            self.host, MQTT, config,
+            syslog=resolve_syslog_target(self.host, self.hosts, self.site, config),
+            console=resolve_console_target(self.host, self.hosts, self.site, config),
+            web_password=adapter_web_password(self.host, config),
+            **kwargs,
+        )
+
+
+@pytest.fixture
+def rig(monkeypatch):
+    return Rig(monkeypatch)
+
+
+# ---------------------------------------------------------------------------
+# scan
+# ---------------------------------------------------------------------------
+
+class TestScan:
+    def test_adapter_without_a_password_is_scanned(self, rig):
+        assert rig.host.tasmota_data.ip == "10.1.90.41"
+        assert rig.host.tasmota_data.firmware_version == "16.1.0(uart)"
+
+    def test_adapter_with_the_derived_password_is_scanned(self, rig):
+        rig.device.web_password = rig.web_password
+        result = rig.rescan()
+        assert ADAPTER in result.data
+        assert result.discrepancies == []
+
+    def test_password_is_only_sent_when_asked_for(self, rig):
+        rig.rescan()
+        rig.device.web_password = rig.web_password
+        result = scan_tasmota(rig.hosts, None, rig.site, web_secret=WEB_SECRET)
+        assert ADAPTER in result.data
+        assert rig.device.requests == [("Status 0", False), ("Status 0", True)]
+
+    def test_adapter_wanting_a_password_with_no_secret_is_reported(self, rig):
+        rig.device.web_password = rig.web_password
+        result = rig.rescan(web_secret="")
+        assert ADAPTER not in result.data
+        assert [(d.kind, d.hostname, d.ip) for d in result.discrepancies] == [
+            ("adapter_unreadable", ADAPTER, "10.1.90.41"),
+        ]
+        assert "web_secret is not set" in result.discrepancies[0].detail
+
+    def test_adapter_with_a_foreign_password_is_reported_not_skipped(self, rig):
+        rig.device.web_password = "set-by-hand-fake"
+        result = rig.rescan()
+        assert ADAPTER not in result.data
+        (problem,) = result.discrepancies
+        assert problem.kind == "adapter_unreadable"
+        assert "rejected the derived web password" in problem.detail
+        assert rig.web_password not in problem.format()
+
+    def test_unreadable_adapter_keeps_its_last_known_data(self, rig):
+        baseline = scan_tasmota(rig.hosts, None, rig.site).data
+        rig.device.web_password = "set-by-hand-fake"
+        result = scan_tasmota(rig.hosts, baseline, rig.site, web_secret=WEB_SECRET)
+        assert result.data[ADAPTER] == baseline[ADAPTER]
+        assert len(result.discrepancies) == 1
+
+    def test_offline_adapter_is_not_a_discrepancy(self, rig):
+        rig.device.online = False
+        assert rig.rescan().discrepancies == []
+
+    def test_other_devices_are_never_offered_a_password(self, rig, monkeypatch):
+        asked = []
+        monkeypatch.setattr(
+            "gdoc2netcfg.supplements.tasmota._fetch_tasmota_status",
+            lambda ip, timeout=3.0: asked.append(ip))
+        scan_tasmota(rig.hosts, None, rig.site, web_secret=WEB_SECRET)
+        # Plugs and the wired Pi go through the plain helper; the two
+        # adapters (10.1.90.41, 10.1.90.42) only through the adapter path.
+        assert sorted(asked) == ["10.1.90.40", "10.1.90.50"]
+        assert {url.split("/")[2] for url in rig.device.urls} == {
+            "10.1.90.41", "10.1.90.42"}
+
+
+# ---------------------------------------------------------------------------
+# targets
+# ---------------------------------------------------------------------------
+
+class TestConsoleTarget:
+    @pytest.mark.parametrize("site_name, allow", [
+        ("welland", "10.1.90.1"), ("monarto", "10.2.90.1"),
+    ])
+    def test_roaming_adapter_allows_this_sites_console_server(
+        self, monkeypatch, site_name, allow,
+    ):
+        rig = Rig(monkeypatch, site_name)
+        target = resolve_console_target(rig.host, rig.hosts, rig.site, _config())
+        assert (target.name, target.allow_ip) == ("rpi5-8gb-portable", allow)
+        assert target.web_password == rig.web_password
+
+    def test_not_an_adapter(self, rig):
+        plug = fx.by_hostname(rig.hosts, "au-plug-1.iot")
+        assert resolve_console_target(plug, rig.hosts, rig.site, _config()) is None
+        assert adapter_web_password(plug, _config()) is None
+
+    def test_empty_console_host_disables_console_configuration(self, rig):
+        config = _config(console_host="")
+        assert resolve_console_target(rig.host, rig.hosts, rig.site, config) is None
+
+    def test_console_host_not_in_inventory(self, rig):
+        with pytest.raises(ValueError, match=r"\[tasmota\] console_host 'nope' not found"):
+            resolve_console_target(
+                rig.host, rig.hosts, rig.site, _config(console_host="nope"))
+
+    def test_console_host_without_a_leg_on_the_adapters_vlan(self, rig):
+        with pytest.raises(ValueError, match="console_host 'desktop' has no interface"):
+            resolve_console_target(
+                rig.host, rig.hosts, rig.site, _config(console_host="desktop"))
+
+    @pytest.mark.parametrize("secret", ["", "short"])
+    def test_console_host_needs_a_strong_web_secret(self, rig, secret):
+        with pytest.raises(ValueError, match="^web_secret must be high-entropy"):
+            resolve_console_target(
+                rig.host, rig.hosts, rig.site, _config(web_secret=secret))
+
+    def test_web_password_differs_from_the_mqtt_password(self, rig):
+        # Even when one secret is used for both keys.
+        config = _config(web_secret=MQTT_SECRET)
+        assert adapter_web_password(rig.host, config) != password(MQTT_SECRET, rig.host)
+
+    def test_target_repr_hides_the_password(self, rig):
+        target = resolve_console_target(rig.host, rig.hosts, rig.site, _config())
+        assert rig.web_password not in repr(target)
+
+    def test_desired_console_settings(self):
+        target = ConsoleTarget("desktop", "10.1.90.1", "fake")
+        assert console_desired_config(target) == {
+            "ConName": "desktop", "ConAllow": "10.1.90.1", "ConPort": "4001",
+            "ConProtocol": "1", "ConSyslog": "1",
+        }
+
+
+# ---------------------------------------------------------------------------
+# reading console settings
+# ---------------------------------------------------------------------------
+
+class TestReadConsoleSettings:
+    EXPECTED = {"ConName": "tasmota-5A29", "ConAllow": "none", "ConPort": "4001",
+                "ConProtocol": "1", "ConSyslog": "1"}
+
+    def test_per_setting_commands_on_firmware_without_conconfig(self, rig):
+        assert read_console_settings(AdapterSession(rig.device.ip)) == self.EXPECTED
+        assert rig.device.commands() == [
+            "ConConfig", "ConName", "ConAllow", "ConPort", "ConProtocol", "ConSyslog"]
+
+    def test_conconfig_is_one_request_when_present(self, monkeypatch):
+        rig = Rig(monkeypatch, conconfig=True)
+        assert read_console_settings(AdapterSession(rig.device.ip)) == self.EXPECTED
+        assert rig.device.commands() == ["ConConfig"]
+
+    def test_stock_tasmota_is_not_mistaken_for_an_adapter(self, monkeypatch):
+        rig = Rig(monkeypatch, firmware=False)
+        with pytest.raises(TasmotaAdapterError, match="console-bridge firmware"):
+            read_console_settings(AdapterSession(rig.device.ip))
+
+    @pytest.mark.parametrize("reply", [
+        {"Command": "Unknown"},
+        {"ConConfig": "Error"},
+        {"ConConfig": {"Port": 4001}},                      # incomplete
+        {"ConConfig": {"Port": 4001, "Allow": None, "Protocol": 1,
+                       "Syslog": 1, "Name": "x"}},          # odd type
+    ])
+    def test_conconfig_reply_not_understood_falls_back(self, reply):
+        assert parse_conconfig(reply) is None
+
+    def test_conconfig_with_prefixed_keys(self):
+        assert parse_conconfig({"ConConfig": {
+            "ConPort": 4001, "ConAllow": "10.1.90.1", "ConProtocol": 1,
+            "ConSyslog": 0, "ConName": "desktop",
+        }}) == {"ConName": "desktop", "ConAllow": "10.1.90.1", "ConPort": "4001",
+                "ConProtocol": "1", "ConSyslog": "0"}
+
+    def test_drift_lists_only_what_differs(self):
+        target = ConsoleTarget("desktop", "10.1.90.1", "fake")
+        current = dict(console_desired_config(target), ConAllow="none")
+        drifts = compute_console_drift(target, current, password_set=True)
+        assert [(d.field, d.current, d.desired) for d in drifts] == [
+            ("ConAllow", "none", "10.1.90.1")]
+
+    def test_missing_password_is_a_drift_without_a_value(self):
+        target = ConsoleTarget("desktop", "10.1.90.1", "fake-derived-value")
+        current = console_desired_config(target)
+        (drift,) = compute_console_drift(target, current, password_set=False)
+        assert (drift.field, drift.current, drift.desired) == (
+            "WebPassword", "(not set)", "(derived)")
+
+
+# ---------------------------------------------------------------------------
+# configure
+# ---------------------------------------------------------------------------
+
+class TestConfigure:
+    def test_fresh_adapter_gets_everything(self, rig, capsys):
+        assert rig.configure(verbose=True) is True
+
+        device = rig.device
+        assert device.con == {
+            "ConName": "rpi5-8gb-portable", "ConAllow": "10.1.90.1",
+            "ConPort": 4001, "ConProtocol": 1, "ConSyslog": 1,
+        }
+        assert device.web_password == rig.web_password
+        assert device.mqtt_password == password(MQTT_SECRET, rig.host)
+        assert device.settings["Hostname"] == "rpi5-8gb-portable-console"
+        assert device.settings["LogHost"] == "10.1.90.1"
+        assert device.settings["MqttUser"] == "tas-rpi5_8gb_portable_console_iot"
+
+        err = capsys.readouterr().err
+        assert "ConAllow: 'none' → '10.1.90.1'" in err
+        assert "WebPassword: '(not set)' → '(derived)'" in err
+        assert "Applied: WebPassword ****" in err
+        assert "Verified: WebPassword is enforced" in err
+        assert "Verified: settings held across the restart" in err
+
+    def test_push_order_keeps_passwords_away_from_the_restart(self, rig):
+        rig.configure()
+        words = [w for w in rig.device.commands()
+                 if w not in ("ConConfig", "Status")]
+        reads = ["ConName", "ConAllow", "ConPort", "ConProtocol", "ConSyslog"]
+        assert words[:5] == reads
+        pushed = words[5:]
+        restarting = ["MqttPassword2", "MqttUser", "MqttHost", "Topic", "Hostname"]
+        # Everything that does not restart the adapter, then the web
+        # password, then the restarting ones: MQTT password first,
+        # Hostname last.
+        assert pushed[-len(restarting):] == restarting
+        assert pushed[-len(restarting) - 1] == "WebPassword2"
+        assert set(pushed[:-len(restarting) - 1]) == {
+            "DeviceName", "FriendlyName1", "SysLog", "LogHost",
+            "ConName", "ConAllow",
+        }
+
+    def test_passwords_use_the_form_that_does_not_echo(self, rig):
+        rig.configure()
+        assert rig.device.plain_password_commands == []
+        assert {"WebPassword2", "MqttPassword2"} <= set(rig.device.commands())
+
+    def test_no_password_in_output_or_urls(self, rig, capsys):
+        rig.configure(verbose=True)
+        captured = capsys.readouterr()
+        mqtt_password = password(MQTT_SECRET, rig.host)
+        for secret in (rig.web_password, mqtt_password, WEB_SECRET, MQTT_SECRET):
+            assert secret not in captured.out + captured.err
+        # The web password is never in a URL; it is the argument of
+        # exactly one command, the one that sets it.
+        with_password = [u for u in rig.device.urls if rig.web_password in u]
+        assert len(with_password) == 1
+        assert "cmnd=WebPassword2%20" in with_password[0]
+
+    def test_second_run_finds_no_drift_and_authenticates(self, rig, capsys):
+        rig.configure()
+        rig.rescan()
+        capsys.readouterr()
+
+        assert rig.configure(verbose=True) is True
+
+        assert f"{ADAPTER}: OK (no drift)" in capsys.readouterr().err
+        assert all(word.startswith("Con") for word in rig.device.commands())
+        # First request unauthenticated (401), then all with the password.
+        assert [auth for _c, auth in rig.device.requests][:2] == [False, True]
+        assert all(auth for _c, auth in rig.device.requests[1:])
+
+    def test_dry_run_reads_live_but_writes_nothing(self, rig, capsys):
+        before = (dict(rig.device.con), dict(rig.device.settings),
+                  rig.device.web_password, rig.device.mqtt_password)
+
+        assert rig.configure(dry_run=True, verbose=True) is True
+
+        assert (dict(rig.device.con), dict(rig.device.settings),
+                rig.device.web_password, rig.device.mqtt_password) == before
+        assert all(" " not in command for command, _auth in rig.device.requests)
+        err = capsys.readouterr().err
+        assert "ConName: 'tasmota-5A29' → 'rpi5-8gb-portable'" in err
+        assert "WebPassword: '(not set)' → '(derived)'" in err
+        assert rig.web_password not in err
+
+    def test_dry_run_of_an_unreachable_adapter_fails_instead_of_guessing(
+        self, rig, capsys,
+    ):
+        rig.device.online = False
+        assert rig.configure(dry_run=True) is False
+        err = capsys.readouterr().err
+        assert f"{ADAPTER} (10.1.90.41): ERROR:" in err
+        assert "ConConfig failed" in err
+
+    def test_foreign_password_fails_loudly_and_changes_nothing(self, rig, capsys):
+        rig.device.web_password = "set-by-hand-fake"
+        assert rig.configure() is False
+        assert "rejected the derived web password" in capsys.readouterr().err
+        assert rig.device.con["ConAllow"] == ""
+        assert rig.device.web_password == "set-by-hand-fake"
+
+    def test_row_marked_as_adapter_on_stock_tasmota_fails(self, monkeypatch, capsys):
+        rig = Rig(monkeypatch, firmware=False)
+        assert rig.configure() is False
+        assert "console-bridge firmware" in capsys.readouterr().err
+        assert rig.device.web_password == ""
+
+    def test_only_drifted_console_setting_is_pushed(self, rig):
+        rig.configure()
+        rig.rescan()
+        rig.device.con["ConAllow"] = "10.1.90.99"
+        assert rig.configure() is True
+        assert rig.device.con["ConAllow"] == "10.1.90.1"
+        assert [c for c, _a in rig.device.requests if " " in c] == [
+            "ConAllow 10.1.90.1"]
+        assert rig.device.restarts == 5  # none added by this run
+
+    def test_console_setting_the_adapter_refuses_is_a_failure(self, rig, capsys, monkeypatch):
+        monkeypatch.setattr(
+            tasmota_configure, "console_desired_config",
+            lambda console: {"ConName": console.name, "ConAllow": "bad",
+                             "ConPort": "4001", "ConProtocol": "1",
+                             "ConSyslog": "1"})
+        assert rig.configure() is False
+        assert ("FAILED: ConAllow bad (the adapter answered 'Error')"
+                in capsys.readouterr().err)
+
+    def test_setting_lost_in_the_restart_is_caught(self, rig, capsys):
+        rig.device.lose_after_restart = {"Hostname"}
+        assert rig.configure() is False
+        assert ("FAILED: Hostname rpi5-8gb-portable-console "
+                "(the adapter has 'lost' after its restart)"
+                in capsys.readouterr().err)
+
+    def test_web_password_that_does_not_take_stops_the_run(
+        self, rig, capsys, monkeypatch,
+    ):
+        real = rig.device._run
+
+        def ignore_web_password(command):
+            if command.startswith("WebPassword2 "):
+                return {"WebPassword": "****"}  # answers, but keeps none
+            return real(command)
+
+        monkeypatch.setattr(rig.device, "_run", ignore_web_password)
+        assert rig.configure() is False
+        err = capsys.readouterr().err
+        assert "FAILED: WebPassword ****" in err
+        # Nothing that restarts the adapter was sent after the failure.
+        assert rig.device.restarts == 0
+        assert "Hostname" not in rig.device.commands()
+
+    def test_adapter_slow_to_come_back_is_waited_for(self, rig, monkeypatch):
+        naps = []
+
+        def nap(seconds):
+            naps.append(seconds)
+            if len(naps) == 3:
+                rig.device.online = True
+
+        monkeypatch.setattr(tasmota_configure.time, "sleep", nap)
+        real = rig.device._restart
+
+        def go_away():
+            real()
+            if rig.device.settings["Hostname"] == "rpi5-8gb-portable-console":
+                rig.device.online = False
+
+        rig.device._restart = go_away
+        assert rig.configure() is True
+        assert naps == [5.0, 2.0, 2.0]
+
+    def test_adapter_that_does_not_come_back_is_a_failure(self, rig, capsys):
+        real = rig.device._restart
+
+        def die():
+            real()
+            if rig.device.settings["Hostname"] == "rpi5-8gb-portable-console":
+                rig.device.online = False
+
+        rig.device._restart = die
+        assert rig.configure() is False
+        assert "the adapter did not come back" in capsys.readouterr().err
+
+    def test_console_host_unset_leaves_console_settings_alone(self, rig):
+        config = _config(console_host="")
+        assert rig.configure(config) is True
+        assert rig.device.con["ConAllow"] == ""
+        assert rig.device.web_password == ""
+        assert not any(w.startswith(("Con", "WebPassword"))
+                       for w in rig.device.commands())
+        # ... but the ordinary settings still go through the adapter path.
+        assert rig.device.settings["Hostname"] == "rpi5-8gb-portable-console"
+
+    def test_console_host_unset_still_authenticates_to_a_protected_adapter(self, rig):
+        rig.device.web_password = rig.web_password
+        rig.rescan()
+        assert rig.configure(_config(console_host="")) is True
+        assert rig.device.settings["LogHost"] == "10.1.90.1"
+
+    def test_monarto_pushes_monarto_addresses(self, monkeypatch):
+        rig = Rig(monkeypatch, "monarto")
+        assert rig.configure() is True
+        assert rig.device.ip == "10.2.90.41"
+        assert rig.device.con["ConAllow"] == "10.2.90.1"
+        assert rig.device.settings["LogHost"] == "10.2.90.1"
+        assert rig.device.con["ConName"] == "rpi5-8gb-portable"
+
+
+class TestConfigureAll:
+    def test_adapters_get_console_settings_and_plugs_do_not(self, rig, monkeypatch):
+        plug = fx.by_hostname(rig.hosts, "au-plug-1.iot")
+        enrich_hosts_with_tasmota(rig.hosts, {
+            ADAPTER: {"ip": "10.1.90.41", "mac": rig.device.mac, "mqtt_count": 1},
+            "au-plug-1.iot": {"ip": "10.1.90.50", "mac": "02:00:00:00:5A:32",
+                              "mqtt_count": 1},
+        })
+        plug_commands = []
+        monkeypatch.setattr(
+            tasmota_configure, "_send_tasmota_command",
+            lambda ip, command, timeout=5.0: plug_commands.append((ip, command)) or {})
+
+        success, fail = configure_all_tasmota_devices(
+            [rig.host, plug], MQTT, _config(), rig.site, rig.hosts)
+
+        assert (success, fail) == (2, 0)
+        assert rig.device.con["ConAllow"] == "10.1.90.1"
+        # The plug is configured exactly as before: plain helper, plain
+        # MqttPassword, no console or web-password command, no Referer path.
+        words = [command.split(" ")[0] for _ip, command in plug_commands]
+        assert {ip for ip, _c in plug_commands} == {"10.1.90.50"}
+        assert "MqttPassword" in words
+        assert not any(w.startswith(("Con", "WebPassword")) or w.endswith("2")
+                       for w in words)

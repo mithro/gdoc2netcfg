@@ -1,5 +1,6 @@
 """Tests for the Tasmota supplement modules (scan, configure, HA status)."""
 
+import http.client
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -442,6 +443,31 @@ class TestFetchTasmotaStatus:
 
         result = _fetch_tasmota_status("10.1.90.1")
         assert result is None
+
+    @pytest.mark.parametrize("error", [
+        http.client.BadStatusLine("SSH-2.0-dropbear"),
+        http.client.RemoteDisconnected("closed without response"),
+    ], ids=["not-http", "closed"])
+    @patch("gdoc2netcfg.supplements.tasmota.urllib.request.urlopen")
+    def test_broken_http_answer_returns_none(self, mock_urlopen, error):
+        # Whatever holds an address on the /24 must not end the scan.
+        mock_urlopen.side_effect = error
+
+        from gdoc2netcfg.supplements.tasmota import _fetch_tasmota_status
+
+        assert _fetch_tasmota_status("10.1.90.1") is None
+
+    @patch("gdoc2netcfg.supplements.tasmota.urllib.request.urlopen")
+    def test_answer_cut_short_returns_none(self, mock_urlopen):
+        mock_resp = MagicMock()
+        mock_resp.read.side_effect = http.client.IncompleteRead(b'{"Sta')
+        mock_resp.__enter__ = MagicMock(return_value=mock_resp)
+        mock_resp.__exit__ = MagicMock(return_value=False)
+        mock_urlopen.return_value = mock_resp
+
+        from gdoc2netcfg.supplements.tasmota import _fetch_tasmota_status
+
+        assert _fetch_tasmota_status("10.1.90.1") is None
 
 
 # ---------------------------------------------------------------------------
@@ -1158,6 +1184,26 @@ class TestSendTasmotaCommand:
 
         result = _send_tasmota_command("10.1.90.10", "DeviceName plug")
         assert result is None
+
+    @patch("gdoc2netcfg.supplements.tasmota_configure.urllib.request.urlopen")
+    def test_broken_http_answer_returns_none(self, mock_urlopen):
+        mock_urlopen.side_effect = http.client.BadStatusLine("SSH-2.0-dropbear")
+
+        from gdoc2netcfg.supplements.tasmota_configure import _send_tasmota_command
+
+        assert _send_tasmota_command("10.1.90.10", "DeviceName plug") is None
+
+    @patch("gdoc2netcfg.supplements.tasmota_configure.urllib.request.urlopen")
+    def test_answer_cut_short_returns_none(self, mock_urlopen):
+        mock_resp = MagicMock()
+        mock_resp.read.side_effect = http.client.IncompleteRead(b'{"Dev')
+        mock_resp.__enter__ = MagicMock(return_value=mock_resp)
+        mock_resp.__exit__ = MagicMock(return_value=False)
+        mock_urlopen.return_value = mock_resp
+
+        from gdoc2netcfg.supplements.tasmota_configure import _send_tasmota_command
+
+        assert _send_tasmota_command("10.1.90.10", "DeviceName plug") is None
 
     @patch("gdoc2netcfg.supplements.tasmota_configure.urllib.request.urlopen")
     def test_invalid_json_returns_none(self, mock_urlopen, capsys):

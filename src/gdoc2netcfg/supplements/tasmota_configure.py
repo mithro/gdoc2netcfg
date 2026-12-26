@@ -11,6 +11,7 @@ the supplement pattern where supplements are read-only.
 from __future__ import annotations
 
 import dataclasses
+import http.client
 import json
 import sys
 import time
@@ -651,7 +652,12 @@ def _send_tasmota_command(
         req = urllib.request.Request(url)
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             body = resp.read()
-    except (urllib.error.URLError, OSError, TimeoutError):
+    except (
+        urllib.error.URLError, OSError, TimeoutError,
+        http.client.HTTPException,
+    ):
+        # http.client's own errors (IncompleteRead, BadStatusLine) are no
+        # URLError or OSError; uncaught, one device would end the run.
         return None
     try:
         return json.loads(body)

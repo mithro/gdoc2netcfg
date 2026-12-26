@@ -11,6 +11,7 @@ tasmota_configure.py.
 
 from __future__ import annotations
 
+import http.client
 import json
 import sys
 import urllib.error
@@ -122,7 +123,13 @@ def _fetch_tasmota_status(ip: str, timeout: float = 3.0) -> dict | None:
         if _is_tasmota_401(exc):
             raise TasmotaPasswordRequired(ip) from None
         return None
-    except (urllib.error.URLError, OSError, TimeoutError):
+    except (
+        urllib.error.URLError, OSError, TimeoutError,
+        http.client.HTTPException,
+    ):
+        # http.client's own errors (an answer cut short is IncompleteRead,
+        # one that is not HTTP is BadStatusLine) are no URLError or OSError;
+        # uncaught, one such host on the /24 would end the whole scan.
         return None
     try:
         return json.loads(body)

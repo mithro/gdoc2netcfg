@@ -4,6 +4,7 @@ The adapter is `tests.fake_console_adapter.FakeAdapter`; everything above
 the HTTP call is the real code, fed by the shared sheet fixture.
 """
 
+import io
 import urllib.error
 
 import pytest
@@ -173,6 +174,83 @@ class TestScan:
         (problem,) = rig.rescan().discrepancies
         assert problem.kind == "adapter_unreadable"
         assert "HTTP 503" in problem.detail
+
+    @staticmethod
+    def _tasmota_401(ip):
+        body = b'{"WARNING":"Need user=<username>&password=<password>"}'
+        return urllib.error.HTTPError(
+            f"http://{ip}/cm?cmnd=Status%200", 401, "Unauthorized", None,
+            io.BytesIO(body))
+
+    def test_plain_probe_raises_on_a_tasmota_that_wants_a_password(self, monkeypatch):
+        from gdoc2netcfg.supplements import tasmota
+
+        monkeypatch.undo()  # the real _fetch_tasmota_status
+
+        def refuse(request, timeout=None):
+            raise self._tasmota_401("10.1.90.77")
+
+        monkeypatch.setattr(tasmota.urllib.request, "urlopen", refuse)
+        with pytest.raises(tasmota.TasmotaPasswordRequired):
+            tasmota._fetch_tasmota_status("10.1.90.77")
+
+    @pytest.mark.parametrize("body", [b"<html>login</html>", b'{"error":"auth"}', b""])
+    def test_plain_probe_ignores_a_401_that_is_not_tasmotas(self, monkeypatch, body):
+        from gdoc2netcfg.supplements import tasmota
+
+        monkeypatch.undo()
+
+        def refuse(request, timeout=None):
+            raise urllib.error.HTTPError(
+                request.full_url, 401, "Unauthorized", None, io.BytesIO(body))
+
+        monkeypatch.setattr(tasmota.urllib.request, "urlopen", refuse)
+        assert tasmota._fetch_tasmota_status("10.1.90.77") is None
+
+    def test_sweep_collects_addresses_that_want_a_password(self, monkeypatch):
+        from gdoc2netcfg.supplements import tasmota
+
+        monkeypatch.undo()
+
+        def fetch(ip, timeout):
+            if ip == "10.1.90.77":
+                raise tasmota.TasmotaPasswordRequired(ip)
+            return None
+
+        monkeypatch.setattr(tasmota, "_fetch_tasmota_status", fetch)
+        refused = []
+        assert tasmota._scan_subnet("10.1.90.", max_workers=8, refused=refused) == {}
+        assert refused == ["10.1.90.77"]
+
+    def test_sweep_401_at_a_non_sheet_address_is_reported(self, rig, monkeypatch):
+        def sweep(prefix, *, refused, **kwargs):
+            # The adapter's own address answers the sweep with 401 too.
+            refused.extend(["10.1.90.77", "10.1.90.41"])
+            return {}
+
+        rig.device.web_password = rig.web_password
+        monkeypatch.setattr("gdoc2netcfg.supplements.tasmota._scan_subnet", sweep)
+        result = rig.rescan()
+        assert [(d.kind, d.ip, d.hostname) for d in result.discrepancies] == [
+            ("password_protected", "10.1.90.77", ""),
+        ]
+        assert "cannot be identified" in result.discrepancies[0].detail
+
+    def test_sheet_device_that_wants_a_password_is_reported_not_offline(
+        self, rig, monkeypatch,
+    ):
+        from gdoc2netcfg.supplements import tasmota
+
+        def fetch(ip, timeout=3.0):
+            if ip == "10.1.90.50":      # au-plug-1: no adapter, no password
+                raise tasmota.TasmotaPasswordRequired(ip)
+            return None
+
+        monkeypatch.setattr(tasmota, "_fetch_tasmota_status", fetch)
+        result = rig.rescan()
+        assert [(d.kind, d.ip, d.hostname) for d in result.discrepancies] == [
+            ("password_protected", "10.1.90.50", "au-plug-1.iot"),
+        ]
 
     def test_other_devices_are_never_offered_a_password(self, rig, monkeypatch):
         asked = []

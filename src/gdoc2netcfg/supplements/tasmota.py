@@ -28,6 +28,7 @@ from gdoc2netcfg.supplements.tasmota_http import (
     UNREACHABLE,
     AdapterSession,
     TasmotaAdapterError,
+    _is_legacy_auth_warning,
     tasmota_request,
 )
 from gdoc2netcfg.utils.controls import parse_controls_cell
@@ -47,7 +48,10 @@ class TasmotaDiscrepancy:
     "duplicate_network_mac", "unidentifiable", "adapter_unreadable" (a
     console adapter answered but could not be read: it wants a web password
     that is not configured or does not match, or it answered with an HTTP
-    error or with something that is not a Status 0 reply).
+    error or with something that is not a Status 0 reply),
+    "password_protected" (a Tasmota device that is no console adapter at
+    its sheet address answered 401: it has a web password, so it cannot be
+    read or even identified, and the scan offers it none).
     """
 
     kind: str
@@ -74,6 +78,27 @@ def _unknown_key(mac: str) -> str:
     return f"{_UNKNOWN_PREFIX}{mac}"
 
 
+class TasmotaPasswordRequired(Exception):
+    """A Tasmota device answered the plain Status 0 probe with its 401."""
+
+
+def _is_tasmota_401(exc: urllib.error.HTTPError) -> bool:
+    """Whether an HTTP error is Tasmota asking for its web password.
+
+    Tasmota's 401 carries ``{"WARNING":"Need user=<username>&password=
+    <password>"}``. Any other 401 (a camera, a printer) is not a device
+    this scan is about. The text is that of the English firmware build; a
+    build in another language words it differently and is not recognised.
+    """
+    if exc.code != 401:
+        return False
+    try:
+        data = json.loads(exc.read())
+    except (OSError, ValueError, AttributeError):
+        return False
+    return isinstance(data, dict) and _is_legacy_auth_warning(data)
+
+
 def _fetch_tasmota_status(ip: str, timeout: float = 3.0) -> dict | None:
     """Fetch Status 0 from a Tasmota device via HTTP.
 
@@ -83,12 +108,20 @@ def _fetch_tasmota_status(ip: str, timeout: float = 3.0) -> dict | None:
 
     Returns:
         Parsed JSON dict from Status 0 response, or None on failure.
+
+    Raises:
+        TasmotaPasswordRequired: a Tasmota device is there but wants a
+            web password. No password is ever sent from here.
     """
     url = f"http://{ip}/cm?cmnd=Status%200"
     try:
         req = urllib.request.Request(url)
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             body = resp.read()
+    except urllib.error.HTTPError as exc:
+        if _is_tasmota_401(exc):
+            raise TasmotaPasswordRequired(ip) from None
+        return None
     except (urllib.error.URLError, OSError, TimeoutError):
         return None
     try:
@@ -207,6 +240,7 @@ def _scan_subnet(
     max_workers: int = 32,
     timeout: float = 2.0,
     verbose: bool = False,
+    refused: list[str] | None = None,
 ) -> dict[str, dict]:
     """Probe all 254 IPs on a /24 subnet for Tasmota devices.
 
@@ -219,11 +253,15 @@ def _scan_subnet(
         max_workers: Concurrent HTTP requests.
         timeout: Per-request timeout.
         verbose: Print progress to stderr.
+        refused: Filled with the addresses where a Tasmota device asked
+            for a web password (it cannot be read or identified).
 
     Returns:
         Mapping of IP address to parsed status dict for responding devices.
     """
     results: dict[str, dict] = {}
+    if refused is None:
+        refused = []
 
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
         futures: list[tuple[str, Future[dict | None]]] = []
@@ -232,7 +270,14 @@ def _scan_subnet(
             futures.append((ip, pool.submit(_fetch_tasmota_status, ip, timeout)))
 
         for ip, future in futures:
-            data = future.result()
+            try:
+                data = future.result()
+            except TasmotaPasswordRequired:
+                refused.append(ip)
+                if verbose:
+                    print(f"  Tasmota at {ip} wants a web password",
+                          file=sys.stderr)
+                continue
             if data is not None:
                 parsed = _parse_tasmota_status(data)
                 results[ip] = parsed
@@ -266,7 +311,9 @@ def scan_tasmota(
     when they ask for one.  An adapter that answers but cannot be read is an
     ``adapter_unreadable`` discrepancy, never a silent miss.  The sweep
     stays unauthenticated: a derived password is not offered to whatever
-    device happens to hold an address.
+    device happens to hold an address.  A Tasmota device that answers the
+    sweep, or the plain probe of a sheet address, with 401 is a
+    ``password_protected`` discrepancy.
 
     Returns a TasmotaScanResult(data, discrepancies).  The caller persists
     ``data`` and tombstones whatever is absent from it.
@@ -304,6 +351,7 @@ def scan_tasmota(
     # Probe known sheet IPs (reliable) and sweep the IoT /24 (discovery);
     # collect every responder keyed by IP.
     found: dict[str, dict] = {}
+    refused: list[str] = []  # addresses where a Tasmota answered 401
     if verbose:
         print(f"Probing {len(known_ips)} known IoT IP(s)...", file=sys.stderr)
     with ThreadPoolExecutor(max_workers=32) as pool:
@@ -319,7 +367,11 @@ def scan_tasmota(
             for ip, host in adapters.items()
         }
         for ip, future in futures.items():
-            raw = future.result()
+            try:
+                raw = future.result()
+            except TasmotaPasswordRequired:
+                refused.append(ip)
+                continue
             if raw is not None:
                 found[ip] = _parse_tasmota_status(raw)
         for ip, adapter_future in adapter_futures.items():
@@ -339,11 +391,36 @@ def scan_tasmota(
         if verbose:
             print(f"Sweeping {iot_prefix}0/24...", file=sys.stderr)
         for ip, parsed in _scan_subnet(
-            iot_prefix, max_workers=32, timeout=2.0, verbose=verbose
+            iot_prefix, max_workers=32, timeout=2.0, verbose=verbose,
+            refused=refused,
         ).items():
             found.setdefault(ip, parsed)  # probe result wins on duplicate IP
     elif verbose:
         print("Sweep skipped — no 'iot' VLAN in site config.", file=sys.stderr)
+
+    # A Tasmota that answers 401 has a web password. A console adapter at
+    # its sheet address was asked with its derived password above and has
+    # its own outcome. Anything else cannot be read, nor identified (the
+    # MAC is behind the password, and none is offered to an address the
+    # sheet does not vouch for): say so instead of calling it absent.
+    sheet_host_at = {
+        str(h.first_ipv4): h.hostname
+        for h in host_by_name.values() if h.first_ipv4 is not None
+    }
+    for ip in sorted(set(refused) - set(adapters) - set(found)):
+        hostname = sheet_host_at.get(ip, "")
+        discrepancies.append(TasmotaDiscrepancy(
+            kind="password_protected", mac="", ip=ip, hostname=hostname,
+            detail=(
+                f"sheet device at {ip} asks for a web password; only "
+                "console adapters are given one, so it cannot be read"
+                if hostname else
+                f"a Tasmota device at {ip}, which is no sheet address, "
+                "asks for a web password, so it cannot be identified (a "
+                "console adapter that is not at its sheet address looks "
+                "like this)"
+            ),
+        ))
 
     # Group responders by normalized MAC.
     by_mac: dict[str, list[tuple[str, dict]]] = {}

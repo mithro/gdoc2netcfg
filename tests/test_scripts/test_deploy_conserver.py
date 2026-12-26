@@ -290,3 +290,117 @@ def test_main_without_permission_changes_nothing_and_exits_two(layout, monkeypat
     assert deploy_conserver.main(["--out", str(out)]) == 2
     assert "run as root" in capsys.readouterr().err
     assert calls == []
+
+
+def _syntax_check_fails(argv, dry):
+    if argv[1] == "-S":
+        raise subprocess.CalledProcessError(65, argv)
+
+
+def _put_back_denied(dst, previous, mode=0o644):
+    raise PermissionError(13, "Permission denied", str(dst))
+
+
+@pytest.mark.parametrize("failing_run, what", [
+    (_syntax_check_fails, "syntax check failed"),
+    (_reload_fails([]), "reload of conserver-server failed"),
+], ids=["syntax-check", "reload"])
+def test_main_says_so_when_the_previous_file_cannot_be_put_back(
+    layout, monkeypatch, capsys, failing_run, what,
+):
+    out, etc, calls = layout
+    _installed(etc).write_text(OLD)
+    monkeypatch.setattr(deploy_conserver, "run", failing_run)
+    monkeypatch.setattr(deploy_conserver, "put_back", _put_back_denied)
+
+    def no_subprocess(argv, **kwargs):
+        raise AssertionError(f"unexpected command {argv}")
+
+    monkeypatch.setattr(deploy_conserver.subprocess, "run", no_subprocess)
+
+    assert deploy_conserver.main(["--out", str(out)]) == 1
+
+    err = capsys.readouterr().err
+    # The new file IS still installed: never "Nothing was changed".
+    assert _installed(etc).read_text() == NEW
+    assert "Nothing was changed" not in err
+    assert what in err
+    assert "could NOT be put back" in err
+    assert f"{_installed(etc)} may be left changed" in err
+
+
+def test_put_back_replaces_the_file_in_one_step_and_keeps_its_mode(layout, monkeypatch):
+    out, etc, calls = layout
+    dst = _installed(etc)
+    dst.write_text(NEW)
+    replaced = []
+    real_replace = deploy_conserver.os.replace
+
+    def replace(src, target):
+        # The whole previous content is in the temporary file beside it
+        # before the name changes hands.
+        assert Path(src).parent == dst.parent
+        assert Path(src).read_text() == OLD
+        assert dst.read_text() == NEW
+        replaced.append(Path(target))
+        real_replace(src, target)
+
+    monkeypatch.setattr(deploy_conserver.os, "replace", replace)
+
+    assert deploy_conserver.put_back(dst, OLD.encode(), 0o600) == (
+        "put the previous file back")
+
+    assert replaced == [dst]
+    assert dst.read_text() == OLD
+    assert dst.stat().st_mode & 0o777 == 0o600
+    assert sorted(p.name for p in dst.parent.iterdir()) == ["all.cf", dst.name]
+
+
+def test_failed_check_puts_the_previous_file_back_with_its_mode(layout, monkeypatch):
+    out, etc, calls = layout
+    _installed(etc).write_text(OLD)
+    _installed(etc).chmod(0o640)
+    monkeypatch.setattr(deploy_conserver, "run", _syntax_check_fails)
+
+    assert deploy_conserver.deploy(out, dry=False) == (1, [])
+
+    assert _installed(etc).read_text() == OLD
+    assert _installed(etc).stat().st_mode & 0o777 == 0o640
+
+
+def test_failed_write_leaves_no_temporary_file(layout, monkeypatch):
+    out, etc, calls = layout
+    dst = _installed(etc)
+    dst.write_text(OLD)
+
+    def denied(src, target):
+        raise PermissionError(13, "Permission denied", str(target))
+
+    monkeypatch.setattr(deploy_conserver.os, "replace", denied)
+
+    with pytest.raises(PermissionError):
+        deploy_conserver.install(out / "etc/conserver/consoles/gdoc2netcfg.cf", dst)
+
+    assert dst.read_text() == OLD
+    assert sorted(p.name for p in dst.parent.iterdir()) == ["all.cf", dst.name]
+
+
+@pytest.mark.parametrize("command", ["conserver", "systemctl"])
+def test_command_that_cannot_be_started_undoes_the_install(
+    layout, monkeypatch, capsys, command,
+):
+    out, etc, calls = layout
+    _installed(etc).write_text(OLD)
+
+    def not_executable(argv, dry):
+        if argv[0] == command:
+            raise PermissionError(13, "Permission denied", argv[0])
+
+    monkeypatch.setattr(deploy_conserver, "run", not_executable)
+
+    assert deploy_conserver.main(["--out", str(out)]) == 1
+
+    assert _installed(etc).read_text() == OLD
+    err = capsys.readouterr().err
+    assert "put the previous file back" in err
+    assert "Nothing was changed" not in err

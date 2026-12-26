@@ -23,6 +23,14 @@ hand-written and is only ever read here:
     Because the file then differs from the generated one again, the next
     run installs, checks and reloads from the start: no state is kept
     anywhere to remember a reload that is still owed.
+  * The file is written, and put back, as a temporary file beside it that
+    then takes its name (os.replace), so conserver never finds half a
+    file. Putting back restores the previous mode; a new file is 0644.
+    If putting back itself fails, that is said, with the path that may
+    be left changed, and the exit status is 1.
+  * When the very first install fails its check, the new file is removed
+    and the hand-added `#include` line is left naming a file that does
+    not exist, exactly as it was before the run: no placeholder is made.
 
 Ends with a path-scoped etckeeper commit (scripts/etckeeper_commit.py) of
 that one file. It is also made when the file was already up to date (a
@@ -32,7 +40,10 @@ exit status. Run as root (sudo make deploy-conserver). --dry-run previews.
 """
 
 import argparse
+import contextlib
+import os
 import shutil
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -69,20 +80,46 @@ def syntax_check(dry: bool) -> None:
     run([conserver_binary(), "-S", "-C", str(ETC / deploy_map.CONSERVER_MAIN)], dry)
 
 
-def install(src: Path, dst: Path) -> None:
+def write_atomically(dst: Path, content: bytes, mode: int) -> None:
+    """Give *dst* this content and mode in one step (a rename beside it)."""
     tmp = dst.with_name(dst.name + ".gdoc2netcfg-new")
-    tmp.write_bytes(src.read_bytes())
-    tmp.chmod(0o644)
-    tmp.rename(dst)
+    try:
+        tmp.write_bytes(content)
+        tmp.chmod(mode)
+        os.replace(tmp, dst)
+    except OSError:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
+        raise
 
 
-def put_back(dst: Path, previous: bytes | None) -> str:
-    """Undo an install; returns what was done, for the message."""
+def install(src: Path, dst: Path) -> None:
+    write_atomically(dst, src.read_bytes(), 0o644)
+
+
+def put_back(dst: Path, previous: bytes | None, mode: int = 0o644) -> str:
+    """Undo an install; returns what was done, for the message.
+
+    *previous* and *mode* are the file's content and permission bits from
+    before the install; None means there was no file.
+    """
     if previous is None:
         dst.unlink()
         return "removed the new file"
-    dst.write_bytes(previous)
+    write_atomically(dst, previous, mode)
     return "put the previous file back"
+
+
+def undo(dst: Path, previous: bytes | None, mode: int) -> tuple[bool, str]:
+    """put_back that reports its own failure: (undone, what to print)."""
+    try:
+        return True, put_back(dst, previous, mode)
+    except OSError as exc:
+        return False, (
+            f"the previous file could NOT be put back ({exc}): {dst} may "
+            "be left changed (still the new file, which conserver reads "
+            "at its next reload or restart). Put it right by hand"
+        )
 
 
 def deploy(out: Path, dry: bool) -> tuple[int, list[Path]]:
@@ -122,25 +159,32 @@ def deploy(out: Path, dry: bool) -> tuple[int, list[Path]]:
         return 0, [dst]
 
     previous = dst.read_bytes() if dst.exists() else None
+    mode = stat.S_IMODE(dst.stat().st_mode) if previous is not None else 0o644
     install(src, dst)
     try:
         syntax_check(dry)
-    except (subprocess.CalledProcessError, FileNotFoundError) as exc:
-        restored = put_back(dst, previous)
+    except (subprocess.CalledProcessError, OSError) as exc:
+        _undone, restored = undo(dst, previous, mode)
         print(f"deploy_conserver: syntax check failed ({exc}); {restored}. "
               f"{SERVICE} was NOT reloaded.", file=sys.stderr)
         return 1, []
     try:
         run(["systemctl", "reload", SERVICE], dry)
-    except (subprocess.CalledProcessError, FileNotFoundError) as exc:
+    except (subprocess.CalledProcessError, OSError) as exc:
+        # OSError: the command could not be started at all.
         # Leaving the new file in place would make the next run see
         # "unchanged" and never reload. With the old file back, the next
         # run does the whole install again.
-        restored = put_back(dst, previous)
+        undone, restored = undo(dst, previous, mode)
+        then = (
+            ", so running this target again retries the whole deploy"
+            if undone else
+            ": running this target again would find it unchanged and not "
+            "reload"
+        )
         print(
             f"deploy_conserver: reload of {SERVICE} failed ({exc}); "
-            f"{restored}, so running this target again retries the whole "
-            f"deploy. {SERVICE} was not stopped: check it with "
+            f"{restored}{then}. {SERVICE} was not stopped: check it with "
             f"`systemctl status {SERVICE}`.",
             file=sys.stderr,
         )

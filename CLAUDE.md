@@ -1008,7 +1008,9 @@ so running the target again makes it.
   adapter, `configure` reads the SysLog level live before sending a
   password; a level of 3 or 4 is first lowered (to the wanted level if that
   is below 3, else to 2) and read back, and if it cannot be read or lowered
-  no password is sent. A wanted level of 3 or 4 is set only after the
+  no password is sent (the message says whether the level is still what it
+  was, or was probably lowered without that being confirmed). A wanted
+  level of 3 or 4 is set only after the
   passwords **and after a restart**, because the syslog sender filters the
   in-memory log buffer by the level of the moment it runs, so raising the
   level in the same boot could still send a buffered line. **Every run

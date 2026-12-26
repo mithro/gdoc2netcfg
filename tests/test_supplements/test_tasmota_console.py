@@ -814,7 +814,70 @@ class TestSyslogWhilePasswordsAreSent:
         monkeypatch.setattr(rig.device, "_run", stuck)
         assert rig.configure(_config(syslog_level=3)) is False
         assert not any(w.endswith("Password2") for w in rig.device.commands())
-        assert "no password was sent" in capsys.readouterr().err
+        err = capsys.readouterr().err
+        assert "no password was sent" in err
+        assert "could not be lowered: it is still 3" in err
+        assert "left at" not in err      # nothing changed on the adapter
+
+    @pytest.mark.parametrize("lost, state", [
+        ("read-back", "is probably 2 now"),
+        ("answer", "may be 2 now"),
+    ])
+    def test_lowered_level_that_cannot_be_confirmed_is_reported_as_such(
+        self, rig, capsys, monkeypatch, lost, state,
+    ):
+        # SysLog 2 reaches the adapter and takes effect; what is lost is
+        # its answer, or the Status 0 that should confirm it.
+        rig.device.settings["SysLog"] = 3
+        rig.rescan()
+        real = rig.device.urlopen
+        lowered = []
+
+        def lossy(request, timeout=None):
+            if "SysLog%202" in request.full_url:
+                reply = real(request, timeout)
+                lowered.append(True)
+                if lost == "answer":
+                    raise urllib.error.URLError("timed out")
+                return reply
+            if lowered:
+                raise urllib.error.URLError("timed out")
+            return real(request, timeout)
+
+        monkeypatch.setattr("gdoc2netcfg.supplements.tasmota_http._open", lossy)
+
+        assert rig.configure(_config(syslog_level=3)) is False
+
+        assert rig.device.settings["SysLog"] == 2
+        assert not any(w.endswith("Password2") for w in rig.device.commands())
+        err = capsys.readouterr().err
+        assert "no password was sent" in err
+        assert "could not be lowered" not in err
+        assert f"it was 3 and {state}" in err
+        assert "SysLog may be left at 2, not the wanted 3" in err
+
+    def test_lowering_to_the_wanted_level_unconfirmed_needs_no_note(
+        self, rig, capsys, monkeypatch,
+    ):
+        rig.device.settings["SysLog"] = 4
+        rig.rescan()
+        real = rig.device.urlopen
+        lowered = []
+
+        def lossy(request, timeout=None):
+            if lowered:
+                raise urllib.error.URLError("timed out")
+            if "SysLog%201" in request.full_url:
+                lowered.append(True)
+            return real(request, timeout)
+
+        monkeypatch.setattr("gdoc2netcfg.supplements.tasmota_http._open", lossy)
+
+        assert rig.configure(_config(syslog_level=1)) is False
+
+        err = capsys.readouterr().err
+        assert "it was 4 and is probably 1 now" in err
+        assert "not the wanted" not in err
 
     def test_level_that_cannot_be_read_means_no_password_is_sent(
         self, rig, capsys, monkeypatch,

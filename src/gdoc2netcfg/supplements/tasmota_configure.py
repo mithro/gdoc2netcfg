@@ -1055,20 +1055,43 @@ def _push_to_adapter(
         if sends_password and level >= _SYSLOG_DEBUG_LEVEL:
             # Still in fields only when it is the wanted level, below 3.
             quiet = fields.pop("SysLog", str(_SYSLOG_QUIET_LEVEL))
-            try:
-                if not push("SysLog", quiet):
-                    raise TasmotaAdapterError("SysLog was not accepted")
-                level = _status_int(
-                    session.command("Status 0"), "StatusLOG", "SysLog",
-                    session.ip)
-                if level >= _SYSLOG_DEBUG_LEVEL:
-                    raise TasmotaAdapterError(f"SysLog is still {level}")
-            except TasmotaAdapterError as exc:
+            found = level
+            # Three ways not to know that the level is low, told apart:
+            # only the last leaves the adapter as it was found.
+            state = ""
+            if not push("SysLog", quiet):
+                state = (
+                    f"SysLog {quiet} was sent but not acknowledged: it "
+                    f"was {found} and may be {quiet} now"
+                )
+            else:
+                try:
+                    level = _status_int(
+                        session.command("Status 0"), "StatusLOG", "SysLog",
+                        session.ip)
+                except TasmotaAdapterError as exc:
+                    state = (
+                        f"SysLog {quiet} was acknowledged, but the level "
+                        f"could not be read back ({exc}): it was {found} "
+                        f"and is probably {quiet} now"
+                    )
+            if state or level >= _SYSLOG_DEBUG_LEVEL:
                 report_failure(
                     "passwords",
                     "no password was sent: the adapter would log it to "
-                    f"syslog, and its SysLog level could not be lowered: {exc}",
+                    "syslog. " + (
+                        state or
+                        "Its SysLog level could not be lowered: it is "
+                        f"still {level}"
+                    ),
                 )
+                if state and quiet != str(wanted):
+                    print(
+                        f"  {host.hostname} ({session.ip}): SysLog may be "
+                        f"left at {quiet}, not the wanted {wanted}: run "
+                        "`tasmota scan`, then configure again",
+                        file=sys.stderr,
+                    )
                 return False
         if hold_back:
             raise_syslog_to = str(wanted)

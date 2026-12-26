@@ -1011,9 +1011,14 @@ so running the target again makes it.
   no password is sent. A wanted level of 3 or 4 is set only after the
   passwords **and after a restart**, because the syslog sender filters the
   in-memory log buffer by the level of the moment it runs, so raising the
-  level in the same boot could still send a buffered line. The restart is
+  level in the same boot could still send a buffered line. **Every run
+  that sets level 3 or 4 does this, also one that sends no password**: an
+  earlier run may have sent one and ended without its restart (it then
+  left SysLog at 2 and failed), and nothing on the router remembers
+  that. So raising an adapter to 3 or 4 always restarts it once, in the
+  same run and before the level is sent. The restart is
   the one `MqttPassword2`/`Hostname` cause anyway, or an explicit
-  `Restart 1` when only the web password was pushed, and it is proven by
+  `Restart 1` when nothing that is pushed restarts it, and it is proven by
   the adapter's boot count (`StatusPRM.BootCount`) having gone up;
   otherwise SysLog stays low, the run fails and says so. The uptime is no
   proof: an adapter that had booted seconds earlier does not show it going

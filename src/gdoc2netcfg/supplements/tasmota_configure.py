@@ -944,13 +944,20 @@ def _push_to_adapter(
 ) -> bool:
     """Push *fields* to a console adapter, in a safe order, and verify.
 
-    0. Only when a password is among them: the adapter's SysLog level is
-       read live. The device logs a password command, password included,
-       at level 3 and above (see ``_SYSLOG_DEBUG_LEVEL``), so a level of 3
-       or 4 on the device is lowered first, to the wanted level if that is
-       below 3 and else to 2, and read back. A wanted level of 3 or 4 (the
-       one being pushed, or else the one found) is held back until step 4.
-       If the level cannot be read or lowered, no password is sent.
+    0. When a password is among them, or a SysLog level of 3 or 4: the
+       adapter's SysLog level is read live. The device logs a password
+       command, password included, at level 3 and above (see
+       ``_SYSLOG_DEBUG_LEVEL``), so before a password is sent a level of 3
+       or 4 on the device is lowered, to the wanted level if that is below
+       3 and else to 2, and read back; if the level cannot be read or
+       lowered, no password is sent. A level of 3 or 4 that is to be SET
+       (the one being pushed, or the one found and lowered) is held back
+       until step 4, **whether or not this run sends a password**: an
+       earlier run may have sent one and ended without a restart, the
+       adapter's log buffer still holds that command, and nothing on this
+       side remembers. So the rule is kept by every run on its own: a
+       level of 3 or 4 is only ever set after a restart this same run has
+       proven, with no password command after it.
     1. Settings that do not restart the adapter. A console setting's
        answer must echo the value sent.
     2. The web password, as ``WebPassword2`` (answers asterisks). Then it
@@ -961,7 +968,7 @@ def _push_to_adapter(
        setting that arrives in the last moment before the restart. Then
        the adapter is waited for and the readable ones are read back.
     4. A SysLog level held back in step 0, now that the restart has
-       emptied the log buffer that held the password commands. If nothing
+       emptied the log buffer that may hold password commands. If nothing
        in step 3 restarted the adapter, ``Restart 1`` does. The restart is
        proven by the boot count having gone up (``_counted_boots``; the
        count before is read after the web password and just before the
@@ -1013,25 +1020,39 @@ def _push_to_adapter(
             print(
                 f"  {host.hostname} ({session.ip}): SysLog is left at "
                 f"{syslog_now}, not the wanted {raise_syslog_to}: run "
-                "`tasmota scan`, then configure again",
+                "`tasmota scan`, then configure again (that run restarts "
+                "the adapter before it raises the level)",
                 file=sys.stderr,
             )
         return False
 
-    if any(name in _MASKED_FIELDS for name in fields):
+    sends_password = any(name in _MASKED_FIELDS for name in fields)
+    sets_debug_level = int(fields.get("SysLog", 0)) >= _SYSLOG_DEBUG_LEVEL
+    if sends_password or sets_debug_level:
         try:
             before = session.command("Status 0")
             level = _status_int(before, "StatusLOG", "SysLog", session.ip)
             wanted = int(fields.get("SysLog", level))
         except TasmotaAdapterError as exc:
-            report_failure(
-                "passwords",
-                f"no password was sent: SysLog level not known: {exc}",
-            )
+            if sends_password:
+                report_failure(
+                    "passwords",
+                    f"no password was sent: SysLog level not known: {exc}",
+                )
+            else:
+                report_failure(
+                    f"SysLog {fields['SysLog']}",
+                    f"nothing was sent: SysLog level not known: {exc}",
+                )
             return False
-        if wanted >= _SYSLOG_DEBUG_LEVEL:
+        hold_back = wanted >= _SYSLOG_DEBUG_LEVEL
+        if hold_back:
             fields.pop("SysLog", None)
-        if level >= _SYSLOG_DEBUG_LEVEL:
+            if not sends_password and level == wanted:
+                # Already there (the cached scan was behind) and nothing
+                # lowers it in this run: there is no level to set.
+                hold_back = False
+        if sends_password and level >= _SYSLOG_DEBUG_LEVEL:
             # Still in fields only when it is the wanted level, below 3.
             quiet = fields.pop("SysLog", str(_SYSLOG_QUIET_LEVEL))
             try:
@@ -1049,13 +1070,13 @@ def _push_to_adapter(
                     f"syslog, and its SysLog level could not be lowered: {exc}",
                 )
                 return False
-        if wanted >= _SYSLOG_DEBUG_LEVEL:
+        if hold_back:
             raise_syslog_to = str(wanted)
             syslog_now = str(level)
             if verbose:
                 print(
-                    f"    SysLog {wanted} is set after the passwords and a "
-                    f"restart (now {level})",
+                    f"    SysLog {wanted} is set last, after a restart "
+                    f"(now {level})",
                     file=sys.stderr,
                 )
 

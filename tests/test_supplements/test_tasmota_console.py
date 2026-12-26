@@ -724,6 +724,12 @@ class TestSyslogWhilePasswordsAreSent:
     def _secrets(rig):
         return (rig.web_password, password(MQTT_SECRET, rig.host))
 
+    @staticmethod
+    def _changes(rig):
+        """Commands received since the last scan that are not reads."""
+        return [c for c, _a in rig.device.requests
+                if " " in c and not c.startswith("Status ")]
+
     def _assert_no_secret_in_syslog(self, rig):
         for secret in self._secrets(rig):
             assert not any(secret in line for line in rig.device.syslog)
@@ -896,6 +902,89 @@ class TestSyslogWhilePasswordsAreSent:
         err = capsys.readouterr().err
         assert "StatusPRM.BootCount" in err
         assert "SysLog is left at 0, not the wanted 3" in err
+
+    def test_run_after_an_unproven_restart_restarts_before_debug_level(
+        self, rig, capsys,
+    ):
+        # Wanted level 3, everything set but the web password. Run 1 sends
+        # the password, then its `Restart 1` does not happen: the password
+        # command is still in the adapter's log buffer.
+        config = _config(syslog_level=3)
+        assert rig.configure(config) is True
+        rig.device.web_password = ""
+        rig.rescan()
+        rig.device.syslog.clear()
+        real_restart = rig.device._restart
+        rig.device._restart = lambda: None
+
+        assert rig.configure(config) is False
+
+        assert "SysLog is left at 2, not the wanted 3" in capsys.readouterr().err
+        assert any(rig.web_password in line for line in rig.device.log_buffer)
+
+        # Run 2, as the message says: scan, then configure. No password is
+        # left to send, only SysLog 3, and it must not go out in this boot.
+        rig.device._restart = real_restart
+        rig.rescan()
+        restarts = rig.device.restarts
+
+        assert rig.configure(config) is True
+
+        assert self._changes(rig) == ["Restart 1", "SysLog 3"]
+        assert rig.device.restarts == restarts + 1
+        assert rig.device.settings["SysLog"] == 3
+        self._assert_no_secret_in_syslog(rig)
+
+    def test_second_unproven_restart_leaves_the_level_low_again(self, rig, capsys):
+        config = _config(syslog_level=3)
+        assert rig.configure(config) is True
+        rig.device.web_password = ""
+        rig.rescan()
+        rig.device.syslog.clear()
+        rig.device._restart = lambda: None
+        assert rig.configure(config) is False
+        rig.rescan()
+        capsys.readouterr()
+
+        assert rig.configure(config) is False
+
+        assert rig.device.settings["SysLog"] == 2
+        self._assert_no_secret_in_syslog(rig)
+        err = capsys.readouterr().err
+        assert "did not restart" in err
+        assert "SysLog is left at 2, not the wanted 3" in err
+
+    @pytest.mark.parametrize("wanted", [3, 4])
+    def test_raising_the_level_alone_restarts_the_adapter_first(self, rig, wanted):
+        # A password sent by an earlier run (wanted level 2 then, so no
+        # restart) can still be in the log buffer when the sheet's level
+        # is later raised: nothing here remembers, so every raise restarts.
+        assert rig.configure() is True
+        rig.device.web_password = ""
+        rig.rescan()
+        assert rig.configure() is True     # web password alone: no restart
+        assert any(rig.web_password in line for line in rig.device.log_buffer)
+        rig.rescan()
+        rig.device.syslog.clear()
+
+        assert rig.configure(_config(syslog_level=wanted)) is True
+
+        assert self._changes(rig) == ["Restart 1", f"SysLog {wanted}"]
+        assert rig.device.settings["SysLog"] == wanted
+        self._assert_no_secret_in_syslog(rig)
+
+    def test_level_found_as_wanted_live_is_left_alone(self, rig):
+        # The cached scan says 2, the adapter is at 3 already: nothing to
+        # set, so nothing to restart for.
+        assert rig.configure(_config(syslog_level=2)) is True
+        rig.rescan()
+        rig.device.settings["SysLog"] = 3
+        restarts = rig.device.restarts
+
+        assert rig.configure(_config(syslog_level=3)) is True
+
+        assert self._changes(rig) == []
+        assert rig.device.restarts == restarts
 
     def test_default_level_needs_no_extra_syslog_command_or_restart(self, rig):
         assert rig.configure() is True

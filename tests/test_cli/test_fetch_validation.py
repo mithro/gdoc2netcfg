@@ -329,3 +329,51 @@ def test_fetch_refuses_a_device_sheet_it_cannot_read(
     assert "Nothing was stored" in err
     assert (cache_dir / "network.csv").read_text() == _GOOD_CSV
     assert not (cache_dir / "config.db").exists()
+
+
+def _console_fetch(fetch_config, monkeypatch, console_of):  # noqa: F811
+    """Run fetch over a network + iot sheet pair; returns (rc, cache_dir)."""
+    config, cache_dir = fetch_config
+    config.write_text(config.read_text().replace(
+        'network = "https://example.com/network"',
+        'network = "https://example.com/network"\n'
+        'iot = "https://example.com/iot"',
+    ))
+    sheets = {
+        "network": (
+            "Machine,MAC Address,IP,Interface\n"
+            "desk,aa:bb:cc:dd:ee:ff,10.1.10.5,eth0\n"
+        ),
+        "iot": (
+            "Machine,MAC Address,IP,Interface,Console Of\n"
+            f"desk-console,aa:bb:cc:dd:ee:01,10.1.90.5,,{console_of}\n"
+        ),
+    }
+
+    def fake_fetch(name, url, timeout=None):
+        return SheetData(name=name, csv_text=sheets[name])
+
+    monkeypatch.setattr("gdoc2netcfg.sources.sheets.fetch_sheet", fake_fetch, raising=True)
+    return cli.main(["-c", str(config), "fetch"]), cache_dir
+
+
+def test_fetch_refuses_console_adapter_of_an_unknown_machine(
+    fetch_config, monkeypatch, capsys,  # noqa: F811
+):
+    rc, cache_dir = _console_fetch(fetch_config, monkeypatch, "no-such-box")
+
+    assert rc == 1
+    err = capsys.readouterr().err
+    assert "desk-console.iot" in err
+    assert "'no-such-box' is no host at this site" in err
+    assert "Nothing was stored" in err
+    assert not (cache_dir / "iot.csv").exists()
+
+
+def test_fetch_caches_console_adapter_of_a_known_machine(
+    fetch_config, monkeypatch,  # noqa: F811
+):
+    rc, cache_dir = _console_fetch(fetch_config, monkeypatch, "desk")
+
+    assert rc == 0
+    assert "Console Of" in (cache_dir / "iot.csv").read_text()

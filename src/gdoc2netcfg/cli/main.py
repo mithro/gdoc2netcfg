@@ -861,6 +861,7 @@ def _get_generator(name: str):
         "known_hosts": ("gdoc2netcfg.generators.known_hosts", "generate_known_hosts"),
         "wifi": ("gdoc2netcfg.generators.wifi", "generate_wifi"),
         "rsyslog": ("gdoc2netcfg.generators.rsyslog", "generate_rsyslog"),
+        "conserver": ("gdoc2netcfg.generators.conserver", "generate_conserver"),
         "dnsmasq_logrotate": (
             "gdoc2netcfg.generators.dnsmasq_logrotate",
             "generate_dnsmasq_logrotate",
@@ -886,8 +887,9 @@ def _resolve_output_path(output_path: str, args: argparse.Namespace) -> Path:
 #: output_dir for generators that need no site configuration at all: without
 #: an entry here an unconfigured generator writes under a directory named
 #: after itself.  dnsmasq_logrotate is in no site toml, and deploy_map expects
-#: its file in the out/etc mirror of /etc.
-DEFAULT_OUTPUT_DIRS = {"dnsmasq_logrotate": "etc"}
+#: its file in the out/etc mirror of /etc.  conserver likewise: its one file
+#: has a fixed place under /etc, so a site needs no toml section to deploy it.
+DEFAULT_OUTPUT_DIRS = {"dnsmasq_logrotate": "etc", "conserver": "etc"}
 
 
 def _write_multi_file_output(name, file_dict, gen_config, args):
@@ -1145,12 +1147,21 @@ def _print_diffs(drift: list[deploy_map.Drift], limit: int) -> None:
 def _report_drift(out: Path, etc: Path, limit: int,
                   diff_lines: int = DEPLOY_CHECK_DIFF_LINES) -> int:
     """Print the generated-vs-installed comparison; 0 in sync, 1 drifted."""
-    drift = deploy_map.find_drift(out, etc=etc)
+    try:
+        drift = deploy_map.find_drift(out, etc=etc)
+    except PermissionError as exc:
+        # /etc/conserver/consoles is 0700: an unprivileged run cannot see
+        # into it.  Not being able to compare is never a pass.
+        print(f"deploy-check: cannot read {exc.filename} ({exc.strerror}) — "
+              "run as root; NOT reporting /etc as in sync", file=sys.stderr)
+        return 2
     for net in deploy_map.skipped_nets(out, etc=etc):
         print(f"  skipped {net}: no {etc}/dnsmasq.d/{net}/ on this host")
     if deploy_map.letsencrypt_skipped(out, etc=etc):
         print(f"  skipped letsencrypt: no {etc}/letsencrypt/certs-available/ "
               "on this host")
+    if deploy_map.conserver_skipped(out, etc=etc):
+        print(f"  skipped conserver: no {etc}/conserver/consoles/ on this host")
 
     if not drift:
         print(f"{etc} is in sync with the generated config.")
@@ -2335,6 +2346,17 @@ def cmd_tasmota_scan(args: argparse.Namespace) -> int:
     all_records = _parse_device_records(csv_data)
     hosts = build_hosts(all_records, config.site)
 
+    # Console adapters may ask for their web password; a weak secret is a
+    # configuration error to fix, not something to derive passwords from.
+    web_secret = config.tasmota.web_secret
+    if web_secret:
+        from gdoc2netcfg.derivations.mqtt_credentials import require_strong_secret
+        try:
+            require_strong_secret(web_secret, "web_secret")
+        except ValueError as exc:
+            print(f"Error: [tasmota] {exc}", file=sys.stderr)
+            return 1
+
     discrepancies: list = []
     age = None if args.force else _fresh_scan_age(config, "tasmota")
     if age is not None:
@@ -2346,6 +2368,7 @@ def cmd_tasmota_scan(args: argparse.Namespace) -> int:
             _load_latest_from_db(config, "load_latest_tasmota"),
             site=config.site,
             verbose=True,
+            web_secret=web_secret,
         )
         tasmota_data = result.data
         discrepancies = result.discrepancies
@@ -2467,13 +2490,38 @@ def cmd_tasmota_configure(args: argparse.Namespace) -> int:
         print(f"Error: [tasmota] {exc}", file=sys.stderr)
         return 1
 
+    from gdoc2netcfg.derivations.console_adapters import is_console_adapter
     from gdoc2netcfg.supplements.tasmota_configure import (
+        TargetResolutionError,
         configure_all_tasmota_devices,
         configure_tasmota_device,
-        resolve_syslog_target,
+        resolve_targets,
     )
 
+    def unresolved(exc: TargetResolutionError) -> int:
+        # console_host / syslog_host missing from the inventory or with no
+        # leg on a device's VLAN, or a bad Syslog Level cell: all found
+        # before the first device is talked to.
+        print(f"Error: {exc}\nnothing was sent to any device.", file=sys.stderr)
+        return 1
+
     hosts = _tasmota_hosts(config)
+
+    # Console adapters: their settings need a web password to protect them,
+    # so console configuration without a usable web_secret is refused here,
+    # before any device is touched. Sites with no adapter are unaffected.
+    if any(is_console_adapter(h) for h in hosts) and (
+        config.tasmota.console_host or config.tasmota.web_secret
+    ):
+        try:
+            require_strong_secret(config.tasmota.web_secret, "web_secret")
+        except ValueError as exc:
+            print(
+                f"Error: [tasmota] {exc} — it derives the console adapters' "
+                "WebPassword, and console_host is set",
+                file=sys.stderr,
+            )
+            return 1
 
     dry_run = args.dry_run
     force = args.force
@@ -2485,11 +2533,14 @@ def cmd_tasmota_configure(args: argparse.Namespace) -> int:
                 h.tasmota_data.device_name if h.tasmota_data else h.hostname
             ),
         )
-        success, fail = configure_all_tasmota_devices(
-            tasmota_hosts, config.homeassistant.mqtt, config.tasmota,
-            config.site, hosts,
-            dry_run=dry_run, verbose=True, force=force,
-        )
+        try:
+            success, fail = configure_all_tasmota_devices(
+                tasmota_hosts, config.homeassistant.mqtt, config.tasmota,
+                config.site, hosts,
+                dry_run=dry_run, verbose=True, force=force,
+            )
+        except TargetResolutionError as exc:
+            return unresolved(exc)
         print(f"\n{success} succeeded, {fail} failed.")
         return 1 if fail > 0 else 0
     else:
@@ -2508,15 +2559,103 @@ def cmd_tasmota_configure(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 1
-        syslog = None
-        if target.tasmota_data.ip:
-            syslog = resolve_syslog_target(
-                target, hosts, config.site, config.tasmota)
+        try:
+            resolved = resolve_targets(
+                [target], hosts, config.site, config.tasmota)[target.hostname]
+        except TargetResolutionError as exc:
+            return unresolved(exc)
         ok = configure_tasmota_device(
             target, config.homeassistant.mqtt, config.tasmota,
-            dry_run=dry_run, verbose=True, force=force, syslog=syslog,
+            dry_run=dry_run, verbose=True, force=force, syslog=resolved.syslog,
+            console=resolved.console, web_password=resolved.web_password,
         )
         return 0 if ok else 1
+
+
+# ---------------------------------------------------------------------------
+# Subcommand: tasmota show-web-password
+# ---------------------------------------------------------------------------
+
+
+def cmd_tasmota_show_web_password(args: argparse.Namespace) -> int:
+    """Print the derived Tasmota WebPassword of console adapter(s).
+
+    WARNING: prints plaintext passwords to stdout by design, for a human
+    who needs to log in to an adapter's web page (user ``admin``). Same
+    derivation as ``tasmota configure`` pushes (single source of truth);
+    reads ``web_secret`` from the site toml, so on prod this runs as root,
+    like ``password``. Never contacts a device and never writes a file.
+
+    Same rules as ``wifi show-login``: explicit adapter name(s) or
+    ``--all``, never both, and a bare invocation is a usage error rather
+    than a fleet-wide plaintext dump. Only console adapters have a web
+    password, so any other host name is refused.
+    """
+    import json
+
+    from gdoc2netcfg.derivations.console_adapters import console_adapters
+    from gdoc2netcfg.derivations.mqtt_credentials import (
+        require_strong_secret,
+        web_password,
+    )
+    from gdoc2netcfg.supplements.tasmota_http import WEB_USERNAME
+
+    if args.all and args.hosts:
+        print(
+            "Error: --all cannot be combined with explicit host names",
+            file=sys.stderr,
+        )
+        return 1
+    if not args.all and not args.hosts:
+        print(
+            "Error: specify console adapter name(s), or --all for every "
+            "adapter (refusing to guess -- this command prints plaintext "
+            "passwords)",
+            file=sys.stderr,
+        )
+        return 1
+
+    config = _load_config(args)
+    csv_data = _load_cached_csvs(config)
+    _enrich_site_from_sheets(config, csv_data)
+    hosts = _build_hosts_from_csvs(config, csv_data)
+
+    try:
+        require_strong_secret(config.tasmota.web_secret, "web_secret")
+        adapters = [entry.adapter for entry in console_adapters(hosts)]
+    except ValueError as exc:
+        print(f"Error: [tasmota] {exc}", file=sys.stderr)
+        return 1
+
+    by_name = {}
+    for adapter in adapters:
+        by_name[adapter.hostname] = adapter
+        by_name.setdefault(adapter.machine_name, adapter)
+
+    if args.all:
+        selected = sorted(adapters, key=lambda h: h.hostname)
+    else:
+        unknown = [name for name in args.hosts if name not in by_name]
+        if unknown:
+            print(
+                f"Error: not console adapters: {', '.join(unknown)}",
+                file=sys.stderr,
+            )
+            return 1
+        selected = [by_name[name] for name in args.hosts]
+
+    secret = config.tasmota.web_secret
+    if args.json:
+        print(json.dumps(
+            {h.hostname: {"username": WEB_USERNAME,
+                          "password": web_password(secret, h)}
+             for h in selected},
+            indent=2,
+        ))
+    else:
+        for h in selected:
+            print(h.hostname, WEB_USERNAME, web_password(secret, h))
+    return 0
 
 
 # ---------------------------------------------------------------------------
@@ -3675,8 +3814,35 @@ def main(argv: list[str] | None = None) -> int:
 
     tasmota_subparsers.add_parser("show", help="Show cached Tasmota data")
 
+    tasmota_swp = tasmota_subparsers.add_parser(
+        "show-web-password",
+        help="Print the derived web password of console adapter(s) "
+             "(WARNING: prints plaintext passwords to stdout)",
+        description="Print the derived Tasmota WebPassword (user 'admin') "
+                    "of ESP32 console adapter(s). WARNING: prints plaintext "
+                    "passwords to stdout; run as root on prod, like "
+                    "`password`. Never contacts a device.",
+    )
+    tasmota_swp.add_argument(
+        "hosts", nargs="*",
+        help="Console adapter name(s) to show (mutually exclusive with --all)",
+    )
+    tasmota_swp.add_argument(
+        "--all", action="store_true",
+        help="Show every console adapter. Required when no names are given: "
+             "a bare invocation is refused.",
+    )
+    tasmota_swp.add_argument(
+        "--json", action="store_true",
+        help="Emit {hostname: {username, password}} as JSON",
+    )
+
     tasmota_configure_parser = tasmota_subparsers.add_parser(
         "configure", help="Push configuration to Tasmota devices",
+        description="Push configuration to Tasmota devices. --dry-run "
+                    "changes nothing; for a console adapter it still reads "
+                    "the adapter's console settings over HTTP, because the "
+                    "cached scan does not hold them.",
     )
     tasmota_configure_parser.add_argument(
         "host", nargs="?", default=None,
@@ -3942,6 +4108,8 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_tasmota_show(args)
         elif args.tasmota_command == "configure":
             return cmd_tasmota_configure(args)
+        elif args.tasmota_command == "show-web-password":
+            return cmd_tasmota_show_web_password(args)
         elif args.tasmota_command == "ha-status":
             return cmd_tasmota_ha_status(args)
         elif args.tasmota_command == "ha-sync":

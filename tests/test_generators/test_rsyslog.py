@@ -600,3 +600,31 @@ def test_toml_bmc_rule_names_the_sheet_bmc(tmp_path, capsys):
     assert main(["-c", str(config), "generate", "--stdout", "rsyslog"]) == 0
     assert 'if $fromhost-ip == "10.1.5.150" and $msg contains "Health EventLog"' in (
         capsys.readouterr().out)
+
+
+class TestConsoleAdapterSenders:
+    """A console adapter needs nothing new here: its own log and the
+    console lines it relays both arrive from its address, and files are
+    named by sending address."""
+
+    @pytest.mark.parametrize("site_name, ip", [
+        ("welland", "10.1.90.41"), ("monarto", "10.2.90.41"),
+    ])
+    def test_roaming_adapter_logs_under_its_sheet_name_at_each_site(
+        self, site_name, ip,
+    ):
+        import json
+
+        from gdoc2netcfg.derivations.dns_names import derive_all_dns_names
+        from tests import console_adapters_fixture as fx
+
+        inventory = fx.inventory(site_name)
+        for host in inventory.hosts:
+            derive_all_dns_names(host, inventory.site)
+        files = generate_rsyslog(inventory)
+        table = json.loads(files["rsyslog.d/remote-logs.names.json"])["table"]
+        names = {row["index"]: row["value"] for row in table}
+        assert names[ip] == "rpi5-8gb-portable-console.iot"
+        gateway = ip.rsplit(".", 1)[0] + ".1"
+        assert (f'input(type="imudp" port="514" address="{gateway}" '
+                'ruleset="remote-iot")') in files["rsyslog.d/remote-logs.conf"]

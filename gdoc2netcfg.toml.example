@@ -135,6 +135,17 @@ syslog_port = 514
 # Site default SysLog level (0=off, 1=error, 2=info, 3=debug, 4=more debug);
 # override per device via the sheet's "Syslog Level" column.
 syslog_level = 2
+# ESP32 serial-console adapters (IoT-sheet rows with a "Console Of" cell).
+# console_host: hostname (in the sheet) of the machine running conserver.
+# The configure step resolves it to that host's IP on each adapter's VLAN
+# and pushes it as ConAllow, with ConName/ConPort/ConProtocol/ConSyslog.
+# Empty disables console configuration.
+console_host = ""
+# web_secret derives each adapter's Tasmota WebPassword (user "admin"),
+# pushed to console adapters only. High-entropy like mqtt_secret
+# (`openssl rand -hex 32`) and a different value. Required once console_host
+# is set. `sudo gdoc2netcfg tasmota show-web-password <adapter>` prints one.
+web_secret = ""
 
 # ── Optional: WiFi-device per-device MQTT credentials ─────────
 # Broker host/port come from [homeassistant.mqtt]. mqtt_secret derives each
@@ -177,6 +188,15 @@ output_dir = "etc/powerdns"
 
 [generators.recursor_forward]
 output = "etc/powerdns/forward-zones.yml"
+
+# conserver consoles for the ESP32 serial-console adapters: one file,
+# etc/conserver/consoles/gdoc2netcfg.cf, deployed by `sudo make
+# deploy-conserver`. It needs no section here (its place under /etc is
+# fixed) and need not be in 'enabled': the deploy target and deploy-check
+# name it. One-time, by hand, in /etc/conserver/consoles/all.cf:
+#   #include /etc/conserver/consoles/gdoc2netcfg.cf
+# [generators.conserver]
+# output_dir = "etc"
 
 # Per-net remote syslog capture (rsyslog drop-in + logrotate; out/etc
 # mirrors /etc — deployed by `sudo make deploy-syslog`).

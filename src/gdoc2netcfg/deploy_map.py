@@ -15,6 +15,7 @@ address, when in truth their reservations had never been installed).
 
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,9 +23,10 @@ from pathlib import Path
 ETC = Path("/etc")
 
 #: The generators whose output a deploy installs — the Makefile's
-#: DEPLOY_GENERATORS plus rsyslog and letsencrypt (``make deploy-syslog`` and
-#: ``make deploy-letsencrypt`` generate those two themselves).  Keep the two in
-#: step: a generator missing here is a component whose drift goes unnoticed.
+#: DEPLOY_GENERATORS plus rsyslog, letsencrypt and conserver (``make
+#: deploy-syslog``, ``make deploy-letsencrypt`` and ``make deploy-conserver``
+#: generate those themselves).  Keep the two in step: a generator missing
+#: here is a component whose drift goes unnoticed.
 #:
 #: ``deploy-check`` passes this tuple to ``generate`` as explicit names, which
 #: is what makes rsyslog and letsencrypt comparable at all: neither appears in
@@ -40,6 +42,7 @@ DEPLOY_GENERATORS = (
     "known_hosts",
     "rsyslog",
     "letsencrypt",
+    "conserver",
 )
 
 #: The ``make`` target that installs each compared component.  deploy-check
@@ -58,6 +61,7 @@ DEPLOY_TARGETS = {
     "known_hosts": "deploy-known-hosts",
     "rsyslog": "deploy-syslog",
     "letsencrypt": "deploy-letsencrypt",
+    "conserver": "deploy-conserver",
 }
 
 #: Installed by the nginx deploy itself (and chowned to www-data), never
@@ -283,6 +287,90 @@ def letsencrypt_pairs(out: Path, etc: Path = ETC) -> list[tuple[Path, Path]]:
     ]
 
 
+#: The one generated conserver file, relative to /etc (the generator's
+#: OUTPUT_PATH; a test keeps the two equal).
+CONSERVER_GENERATED = Path("conserver") / "consoles" / "gdoc2netcfg.cf"
+
+#: conserver's top-level config, where its ``#include`` chain starts.
+CONSERVER_MAIN = Path("conserver") / "conserver.cf"
+
+#: conserver.cf(5): at most 10 levels of ``#include``.
+_CONSERVER_INCLUDE_DEPTH = 10
+
+
+def conserver_pair(out: Path, etc: Path = ETC) -> tuple[Path, Path]:
+    """The generated console file and where `make deploy-conserver` puts it."""
+    return out / "etc" / CONSERVER_GENERATED, etc / CONSERVER_GENERATED
+
+
+def conserver_deployed(etc: Path = ETC) -> bool:
+    """True when this host runs conserver with per-console include files.
+
+    The hand-written layout keeps one file per console under
+    ``/etc/conserver/consoles/``.  A host without that directory has no
+    conserver to configure, which is a site difference, not a stale deploy
+    — the same treatment ``letsencrypt_deployed`` gives a missing
+    ``certs-available/``.
+    """
+    return (etc / CONSERVER_GENERATED).parent.is_dir()
+
+
+def conserver_skipped(out: Path, *, etc: Path = ETC) -> bool:
+    """True when the generator produced a file this host does not install."""
+    return conserver_pair(out, etc)[0].exists() and not conserver_deployed(etc)
+
+
+def conserver_include_target() -> str:
+    """The absolute path a ``#include`` line must name: the installed file.
+
+    Always under the real ``/etc``, whatever *etc* a caller compares
+    against: it is the text of a line in a live config file.
+    """
+    return str(ETC / CONSERVER_GENERATED)
+
+
+def conserver_included(etc: Path = ETC) -> bool:
+    """True when conserver's config reaches the generated file by ``#include``.
+
+    Follows ``#include`` lines from ``conserver.cf`` the way conserver does
+    (column 0, the rest of the line is the file name).  The hand-written
+    files are only ever read: a missing include is reported to the
+    operator, never added for them.  Included paths are absolute under
+    ``/etc``; they are read under *etc* so a test tree works.
+
+    Raises:
+        PermissionError: a config file exists but cannot be read (the
+            caller is not root).
+    """
+    target = conserver_include_target()
+    seen: set[Path] = set()
+
+    def visit(path: Path, depth: int) -> bool:
+        if depth > _CONSERVER_INCLUDE_DEPTH or path in seen:
+            return False
+        seen.add(path)
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except (FileNotFoundError, IsADirectoryError, NotADirectoryError):
+            return False
+        # PermissionError is NOT caught: consoles/ is 0700, and "cannot
+        # read it" must never be reported as "the include is missing".
+        for line in text.splitlines():
+            if not line.startswith("#include") or not line[8:9].isspace():
+                continue
+            name = line[8:].strip()
+            if name == target:
+                return True
+            included = Path(name)
+            if included.is_relative_to(ETC):
+                included = etc / included.relative_to(ETC)
+            if visit(included, depth + 1):
+                return True
+        return False
+
+    return visit(etc / CONSERVER_MAIN, 0)
+
+
 def _compare(component: str, src: Path, dst: Path) -> list[Drift]:
     """Drift for a single generated file, or [] when it is in sync."""
     if not src.exists():
@@ -381,4 +469,15 @@ def find_drift(out: Path, *, etc: Path = ETC) -> list[Drift]:
     drift += _compare("known_hosts", *known_hosts_pair(out, etc))
     for src, dst in syslog_pairs(out, etc):
         drift += _compare("syslog", src, dst)
+    if conserver_deployed(etc):
+        src, dst = conserver_pair(out, etc)
+        # /etc/conserver/consoles is 0700 (conserver's own user).  Path.exists
+        # answers False for a file it may not look at, which would turn "not
+        # allowed to compare" into "missing"; stat says which it is, and a
+        # PermissionError reaches the caller.
+        try:
+            os.stat(dst)
+        except FileNotFoundError:
+            pass
+        drift += _compare("conserver", src, dst)
     return drift

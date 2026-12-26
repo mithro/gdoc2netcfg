@@ -4,6 +4,13 @@ Given a per-consumer secret and a host, derives a stable broker
 `(username, password)`:  username = f"{prefix}{<id>}",  password =
 sha256(secret + <id>) hex, where <id> = node_id(host.hostname). This is a
 deterministic KDF (recomputable by Ansible), not a salted password hash.
+
+The same core derives non-MQTT per-device secrets: `derive(secret, host,
+label)` hashes `secret + label + <id>`, and a label carries a character
+`node_id` can never produce, so a labelled value never equals the MQTT
+password of any host, even when one secret is reused for both.
+`web_password` (label `web:`) is the Tasmota WebPassword of a console
+adapter.
 """
 
 from __future__ import annotations
@@ -30,9 +37,35 @@ def username(prefix: str, host: Host) -> str:
     return f"{prefix}{credential_key(host)}"
 
 
+#: Derivation label of a console adapter's Tasmota WebPassword.
+WEB_PASSWORD_LABEL = "web:"
+
+
+def derive(secret: str, host: Host, label: str = "") -> str:
+    """`sha256(secret + label + <id>)` as 64-char lowercase hex.
+
+    A non-empty *label* must contain a character outside `[a-z0-9_]` (the
+    alphabet of `node_id`), which is what keeps `label + <id>` from being
+    another host's `<id>`.
+    """
+    if label and all(c.islower() or c.isdigit() or c == "_" for c in label):
+        raise ValueError(
+            f"derivation label {label!r} could be mistaken for part of a "
+            "host id: it needs a character outside [a-z0-9_]"
+        )
+    return hashlib.sha256(
+        (secret + label + credential_key(host)).encode()
+    ).hexdigest()
+
+
 def password(secret: str, host: Host) -> str:
     """`sha256(secret + <id>)` as 64-char lowercase hex."""
-    return hashlib.sha256((secret + credential_key(host)).encode()).hexdigest()
+    return derive(secret, host)
+
+
+def web_password(secret: str, host: Host) -> str:
+    """A console adapter's Tasmota WebPassword: `sha256(secret + "web:" + <id>)`."""
+    return derive(secret, host, WEB_PASSWORD_LABEL)
 
 
 def check_collisions(hosts: list[Host]) -> None:
@@ -49,11 +82,12 @@ def check_collisions(hosts: list[Host]) -> None:
         seen[key] = host.hostname
 
 
-def require_strong_secret(secret: str) -> None:
+def require_strong_secret(secret: str, name: str = "mqtt_secret") -> None:
     """Fail loud on an empty / trivially-short secret (the scheme's security
-    rests entirely on the secret's entropy)."""
+    rests entirely on the secret's entropy). *name* is the toml key, for the
+    message only."""
     if len(secret) < _MIN_SECRET_LEN:
         raise ValueError(
-            f"mqtt_secret must be high-entropy (>= {_MIN_SECRET_LEN} chars; "
+            f"{name} must be high-entropy (>= {_MIN_SECRET_LEN} chars; "
             "recommend `openssl rand -hex 32`)"
         )

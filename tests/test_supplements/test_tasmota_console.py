@@ -74,6 +74,8 @@ class Rig:
         self.host = fx.by_hostname(self.hosts, ADAPTER)
         self.device = FakeAdapter(
             f"10.{octet}.90.41", **adapter_kwargs).install(monkeypatch)
+        # Waiting costs no real time, but the adapter's uptime moves on.
+        monkeypatch.setattr(tasmota_configure.time, "sleep", self.device.sleep)
         self.web_password = web_password(WEB_SECRET, self.host)
         self.rescan()
 
@@ -838,6 +840,62 @@ class TestSyslogWhilePasswordsAreSent:
         self._assert_no_secret_in_syslog(rig)
         err = capsys.readouterr().err
         assert "did not restart" in err and "SysLog is left at 2" in err
+
+    def test_adapter_that_had_only_just_booted_still_proves_its_restart(
+        self, rig,
+    ):
+        # Up for 3 s before, 5 s after the restart: the uptime did not go
+        # down, and the boot count of the first boot was not yet written.
+        rig.device.boot(3)
+
+        assert rig.configure(_config(syslog_level=3)) is True
+
+        assert rig.device.settings["SysLog"] == 3
+        assert rig.device.restarts > 0
+        self._assert_no_secret_in_syslog(rig)
+
+    def test_boot_counted_late_is_not_taken_for_a_restart(self, rig, capsys):
+        # A boot is added to BootCount when it is 10 s old. An adapter 3 s
+        # into a boot that then does NOT restart must not look restarted
+        # because that count arrives while the passwords are sent.
+        rig.device.boot(3)
+        rig.device._restart = lambda: None
+
+        assert rig.configure(_config(syslog_level=3)) is False
+
+        assert rig.device.settings["SysLog"] == 0
+        self._assert_no_secret_in_syslog(rig)
+        assert "did not restart" in capsys.readouterr().err
+
+    def test_uptime_that_went_down_is_not_taken_for_a_restart(self, rig, capsys):
+        # UptimeSec is the clock minus the start time once the adapter has
+        # the time, so a clock correction can lower it without a restart.
+        rig.device._restart = lambda: setattr(rig.device, "uptime", 5)
+
+        assert rig.configure(_config(syslog_level=3)) is False
+
+        self._assert_no_secret_in_syslog(rig)
+        assert "did not restart" in capsys.readouterr().err
+
+    def test_boot_count_that_cannot_be_read_stops_before_the_restart(
+        self, rig, capsys, monkeypatch,
+    ):
+        real = rig.device.status0
+
+        def no_boot_count():
+            status = real()
+            del status["StatusPRM"]
+            return status
+
+        monkeypatch.setattr(rig.device, "status0", no_boot_count)
+
+        assert rig.configure(_config(syslog_level=3)) is False
+
+        assert rig.device.restarts == 0
+        assert rig.device.settings["SysLog"] == 0
+        err = capsys.readouterr().err
+        assert "StatusPRM.BootCount" in err
+        assert "SysLog is left at 0, not the wanted 3" in err
 
     def test_default_level_needs_no_extra_syslog_command_or_restart(self, rig):
         assert rig.configure() is True

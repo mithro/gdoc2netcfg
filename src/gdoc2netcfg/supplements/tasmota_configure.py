@@ -231,6 +231,19 @@ _RESTART_SETTLE_SECONDS = 5.0
 _RESTART_WAIT_SECONDS = 60.0
 _RESTART_POLL_SECONDS = 2.0
 
+# A restart is proven by ``StatusPRM.BootCount`` having gone up. Tasmota
+# adds one per boot, in flash, and nothing else changes it but ``Reset 99``
+# (16.1.0, support_tasmota.ino, PerformEverySecond). The uptime is no proof:
+# an adapter 3 s old that restarts is 5 s old afterwards, and once the
+# adapter has the time, ``UptimeSec`` is the clock minus the start time
+# (support_rtc.ino, UpTime), which a clock correction can lower. But a
+# boot is only counted when it is ``BOOT_LOOP_TIME`` = 10 s old
+# (tasmota.h), so a count read from a younger boot does not include that
+# boot yet. A count is therefore only read from an adapter that has been
+# up for this long, three times that margin, and waited for otherwise.
+_BOOT_COUNTED_SECONDS = 30
+_BOOT_COUNT_ATTEMPTS = 3
+
 # How often an adapter is asked whether it requires its web password before
 # "it did not say" becomes a failure.
 _PASSWORD_CHECK_ATTEMPTS = 4
@@ -897,6 +910,30 @@ def _status_int(reply: dict, section: str, key: str, ip: str) -> int:
     return value
 
 
+def _counted_boots(session: AdapterSession, reply: dict | None = None) -> int:
+    """The adapter's BootCount, read once it includes the current boot.
+
+    Args:
+        reply: A ``Status 0`` reply just received, to start from.
+
+    Raises:
+        TasmotaAdapterError: it could not be read, or the adapter did not
+            stay up long enough for the count to mean anything.
+    """
+    for _attempt in range(_BOOT_COUNT_ATTEMPTS):
+        if reply is None:
+            reply = session.command("Status 0")
+        uptime = _status_int(reply, "StatusSTS", "UptimeSec", session.ip)
+        if uptime >= _BOOT_COUNTED_SECONDS:
+            return _status_int(reply, "StatusPRM", "BootCount", session.ip)
+        time.sleep(_BOOT_COUNTED_SECONDS - uptime + 1)
+        reply = None
+    raise TasmotaAdapterError(
+        f"{session.ip}: not up for {_BOOT_COUNTED_SECONDS} s after "
+        f"{_BOOT_COUNT_ATTEMPTS} waits, so its boot count says nothing yet"
+    )
+
+
 def _push_to_adapter(
     host: Host,
     session: AdapterSession,
@@ -926,9 +963,12 @@ def _push_to_adapter(
     4. A SysLog level held back in step 0, now that the restart has
        emptied the log buffer that held the password commands. If nothing
        in step 3 restarted the adapter, ``Restart 1`` does. The restart is
-       proven by the uptime having gone down; without that proof the
-       level stays where it is and the run fails. SysLog itself restarts
-       nothing, so this last setting is not one a restart can lose.
+       proven by the boot count having gone up (``_counted_boots``; the
+       count before is read after the web password and just before the
+       first command of step 3, and if it cannot be read nothing that
+       restarts the adapter is sent). Without that proof the level stays
+       where it is and the run fails. SysLog itself restarts nothing, so
+       this last setting is not one a restart can lose.
 
     Failures are always printed, whatever *verbose* says. A password is
     never printed: not in a command, an answer or an error.
@@ -965,7 +1005,7 @@ def _push_to_adapter(
 
     fields = dict(fields)
     raise_syslog_to: str | None = None   # step 4's level, when held back
-    uptime_before = 0
+    boots_before = 0
     syslog_now = ""
 
     def fail() -> bool:
@@ -983,9 +1023,6 @@ def _push_to_adapter(
             before = session.command("Status 0")
             level = _status_int(before, "StatusLOG", "SysLog", session.ip)
             wanted = int(fields.get("SysLog", level))
-            if wanted >= _SYSLOG_DEBUG_LEVEL:
-                uptime_before = _status_int(
-                    before, "StatusSTS", "UptimeSec", session.ip)
         except TasmotaAdapterError as exc:
             report_failure(
                 "passwords",
@@ -1050,6 +1087,16 @@ def _push_to_adapter(
             print("    Verified: WebPassword is enforced", file=sys.stderr)
 
     restarting = [name for name in _RESTARTING_FIELDS if name in fields]
+    if raise_syslog_to is not None:
+        try:
+            boots_before = _counted_boots(session)
+        except TasmotaAdapterError as exc:
+            report_failure(
+                f"SysLog {raise_syslog_to}",
+                "nothing that restarts the adapter was sent: there is no "
+                f"boot count to prove the restart by: {exc}",
+            )
+            return fail()
     for name in restarting:
         all_ok = push(name, fields[name]) and all_ok
     if not restarting:
@@ -1097,17 +1144,23 @@ def _push_to_adapter(
 
     if raise_syslog_to is not None:
         shown = f"SysLog {raise_syslog_to}"
+        if verbose:
+            print(
+                "    Waiting until the adapter has been up for "
+                f"{_BOOT_COUNTED_SECONDS} s: its boot count proves the restart",
+                file=sys.stderr,
+            )
         try:
-            uptime = _status_int(back, "StatusSTS", "UptimeSec", session.ip)
+            boots = _counted_boots(session, back)
         except TasmotaAdapterError as exc:
             report_failure(shown, f"restart not proven: {exc}")
             return fail()
-        if uptime >= uptime_before:
+        if boots <= boots_before:
             report_failure(
                 shown,
-                f"the adapter did not restart (up {uptime} s, and "
-                f"{uptime_before} s before): its log buffer may still hold "
-                "a password command",
+                f"the adapter did not restart (boot count {boots}, and "
+                f"{boots_before} before): its log buffer may still hold a "
+                "password command",
             )
             return fail()
         if not push("SysLog", raise_syslog_to):

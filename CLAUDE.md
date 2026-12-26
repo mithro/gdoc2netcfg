@@ -1014,8 +1014,13 @@ so running the target again makes it.
   level in the same boot could still send a buffered line. The restart is
   the one `MqttPassword2`/`Hostname` cause anyway, or an explicit
   `Restart 1` when only the web password was pushed, and it is proven by
-  the uptime having gone down; otherwise SysLog stays low, the run fails
-  and says so. Only SysLog is handled: `WebLog`, `MqttLog` and `SerialLog`
+  the adapter's boot count (`StatusPRM.BootCount`) having gone up;
+  otherwise SysLog stays low, the run fails and says so. The uptime is no
+  proof: an adapter that had booted seconds earlier does not show it going
+  down, and a clock correction can lower it. Tasmota counts a boot when it
+  is 10 s old, so the count is only read from an adapter up for 30 s and
+  is waited for otherwise: a run that sets level 3 or 4 takes about half a
+  minute longer. Only SysLog is handled: `WebLog`, `MqttLog` and `SerialLog`
   at 3 or more show the same line on the web console, the broker and the
   serial port, and nothing here sets or checks them.
 - **Not so for every other Tasmota device** (unchanged, and a known

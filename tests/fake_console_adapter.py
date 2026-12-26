@@ -24,6 +24,11 @@ console-bridge driver's command handlers):
 * Hostname, Topic and the Mqtt* settings restart the device, and so does
   ``Restart 1``. The restart is over when the next ``Status 0`` is
   answered: uptime starts again and the log buffer is empty;
+* ``StatusPRM.BootCount`` goes up by one per boot, but only once the boot
+  is 10 seconds old (``BOOT_LOOP_TIME`` in ``PerformEverySecond``): a
+  ``Status 0`` from a younger boot still shows the count before it.
+  ``sleep`` (what the tests put in place of ``time.sleep``) lets the
+  uptime advance, and each ``Status 0`` advances it by a second;
 * every command is logged at debug level WITH its argument (Tasmota's
   ``CMD: ... Data '<data>'`` line), a password being set included. The
   line goes to syslog when ``SysLog`` is 3 or more. Otherwise it stays in
@@ -69,6 +74,8 @@ class FakeAdapter:
         self.restarts = 0
         self.restart_pending = False
         self.uptime = 600
+        self.boot_count = 41            # boots counted so far, this one included
+        self.boot_counted = True        # False until this boot is 10 s old
         self.log_buffer: list[str] = []  # debug lines not sent to syslog
         self.syslog: list[str] = []      # lines sent to syslog
         self.lose_after_restart: set[str] = set()   # settings a restart drops
@@ -196,6 +203,16 @@ class FakeAdapter:
             value = "none"
         return {name: value}
 
+    def sleep(self, seconds: float) -> None:
+        """Stands in for ``time.sleep``: the adapter's clock runs on."""
+        self.uptime += int(seconds)
+
+    def boot(self, uptime: int) -> None:
+        """Put the adapter *uptime* seconds into a new boot."""
+        self.uptime = uptime
+        self.boot_counted = False
+        self.log_buffer.clear()
+
     def _restart(self) -> None:
         self.restarts += 1
         self.restart_pending = True
@@ -206,14 +223,18 @@ class FakeAdapter:
         s = self.settings
         if self.restart_pending:        # back from the restart
             self.restart_pending = False
-            self.uptime = 5
-            self.log_buffer.clear()
+            self.boot(5)
         else:
             self.uptime += 1
+        if not self.boot_counted and self.uptime >= 10:
+            self.boot_counted = True
+            self.boot_count += 1
         return {
             "Status": {"DeviceName": s["DeviceName"],
                        "FriendlyName": [s["FriendlyName1"]],
                        "Topic": s["Topic"], "Module": 0},
+            "StatusPRM": {"RestartReason": "Software reset CPU",
+                          "BootCount": self.boot_count},
             "StatusNET": {"Hostname": s["Hostname"], "Mac": self.mac,
                           "IPAddress": self.ip},
             "StatusMQT": {"MqttHost": s["MqttHost"], "MqttPort": s["MqttPort"],

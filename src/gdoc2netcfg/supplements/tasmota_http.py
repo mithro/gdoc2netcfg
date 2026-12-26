@@ -40,6 +40,7 @@ WEB_USERNAME = "admin"
 OK = "ok"
 AUTH_REQUIRED = "auth_required"
 UNREACHABLE = "unreachable"
+HTTP_ERROR = "http_error"
 INVALID = "invalid"
 
 
@@ -51,8 +52,10 @@ class WebReply:
         status: ``OK`` (``data`` holds the JSON object), ``AUTH_REQUIRED``
             (401, or the pre-401 ``WARNING`` body of old firmware),
             ``UNREACHABLE`` (no usable HTTP answer: none at all, one cut
-            short, one that is not HTTP; or an unexpected HTTP error)
-            or ``INVALID`` (an answer that is not a JSON object).
+            short, or one that is not HTTP), ``HTTP_ERROR`` (an HTTP
+            status other than 200 or 401, a refused redirect included:
+            something answered, so this is never "offline") or ``INVALID``
+            (an answer that is not a JSON object).
         data: Parsed JSON object when ``status`` is ``OK``.
         detail: Human-readable reason for a non-``OK`` status.
     """
@@ -141,7 +144,7 @@ def tasmota_request(
     except urllib.error.HTTPError as exc:
         if exc.code == 401:
             return WebReply(AUTH_REQUIRED, detail="HTTP 401")
-        return WebReply(UNREACHABLE, detail=f"HTTP {exc.code}")
+        return WebReply(HTTP_ERROR, detail=f"HTTP {exc.code}")
     except (
         urllib.error.URLError, OSError, TimeoutError,
         http.client.HTTPException,

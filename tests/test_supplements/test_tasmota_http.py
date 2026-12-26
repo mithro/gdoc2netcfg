@@ -8,6 +8,7 @@ import pytest
 
 from gdoc2netcfg.supplements.tasmota_http import (
     AUTH_REQUIRED,
+    HTTP_ERROR,
     INVALID,
     OK,
     UNREACHABLE,
@@ -73,14 +74,14 @@ class TestRequest:
         reply = tasmota_request(IP, "WebPassword2 " + PASSWORD)
         assert (reply.status, reply.detail) == (UNREACHABLE, "URLError")
 
-    def test_other_http_error_is_unreachable(self, monkeypatch):
+    def test_other_http_error_is_not_called_unreachable(self, monkeypatch):
         def boom(request, timeout=None):
             raise urllib.error.HTTPError(request.full_url, 500, "x", None, None)
 
         monkeypatch.setattr(
             "gdoc2netcfg.supplements.tasmota_http._open", boom)
         reply = tasmota_request(IP, "ConPort")
-        assert (reply.status, reply.detail) == (UNREACHABLE, "HTTP 500")
+        assert (reply.status, reply.detail) == (HTTP_ERROR, "HTTP 500")
 
     @pytest.mark.parametrize("body", [b"<html>", b"[1, 2]"])
     def test_non_object_reply_is_invalid(self, monkeypatch, body):
@@ -158,8 +159,7 @@ class TestOverRealHttp:
 
         server.answer = answer
         reply = tasmota_request(address, "ConPort", web_password=PASSWORD)
-        assert reply.status != OK
-        assert reply.detail == f"HTTP {code}"
+        assert (reply.status, reply.detail) == (HTTP_ERROR, f"HTTP {code}")
         # The Authorization header and the command went to the device
         # asked, and nowhere else.
         assert [path for _m, path, _h in server.seen] == ["/cm?cmnd=ConPort"]

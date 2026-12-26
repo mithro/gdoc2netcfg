@@ -46,7 +46,8 @@ class TasmotaDiscrepancy:
     kind is one of: "unknown_device", "ip_mismatch", "duplicate_sheet_mac",
     "duplicate_network_mac", "unidentifiable", "adapter_unreadable" (a
     console adapter answered but could not be read: it wants a web password
-    that is not configured or does not match).
+    that is not configured or does not match, or it answered with an HTTP
+    error or with something that is not a Status 0 reply).
     """
 
     kind: str
@@ -122,7 +123,8 @@ def _fetch_adapter_status(
     Returns:
         (status, "") on success; (None, "") when the adapter did not
         answer at all (offline, like any other device); (None, reason)
-        when it answered but could not be read, which the caller reports.
+        when it answered but could not be read (refused password, HTTP
+        error, not JSON), which the caller reports.
     """
     # Tell "offline" from "refused" first: only the latter is an error.
     probe = tasmota_request(ip, "Status 0", timeout=timeout)

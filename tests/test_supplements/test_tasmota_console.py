@@ -146,6 +146,30 @@ class TestScan:
         rig.device.online = False
         assert rig.rescan().discrepancies == []
 
+    def test_adapter_answering_an_http_error_is_reported_not_offline(self, rig):
+        rig.device.http_error = 500
+        result = rig.rescan()
+        (problem,) = result.discrepancies
+        assert (problem.kind, problem.hostname) == ("adapter_unreadable", ADAPTER)
+        assert "HTTP 500" in problem.detail
+
+    def test_http_error_after_the_password_was_accepted_is_reported(
+        self, rig, monkeypatch,
+    ):
+        rig.device.web_password = rig.web_password
+        real = rig.device.urlopen
+
+        def error_once_authenticated(request, timeout=None):
+            if request.get_header("Authorization"):
+                rig.device.http_error = 503
+            return real(request, timeout)
+
+        monkeypatch.setattr(
+            "gdoc2netcfg.supplements.tasmota_http._open", error_once_authenticated)
+        (problem,) = rig.rescan().discrepancies
+        assert problem.kind == "adapter_unreadable"
+        assert "HTTP 503" in problem.detail
+
     def test_other_devices_are_never_offered_a_password(self, rig, monkeypatch):
         asked = []
         monkeypatch.setattr(

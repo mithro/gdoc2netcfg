@@ -43,6 +43,7 @@ class FakeAdapter:
         self.conconfig = conconfig      # firmware that has the ConConfig command
         self.firmware = firmware        # False: stock Tasmota, no Con* commands
         self.online = True
+        self.http_error = None          # an HTTP status to answer everything with
         self.con = {"ConName": "tasmota-5A29", "ConAllow": "", "ConPort": 4001,
                     "ConProtocol": 1, "ConSyslog": 1}
         self.settings = {
@@ -76,6 +77,8 @@ class FakeAdapter:
         authenticated = self._authenticated(request)
         command = urllib.parse.parse_qs(parsed.query)["cmnd"][0]
         self.requests.append((command, authenticated))
+        if self.http_error is not None:
+            raise urllib.error.HTTPError(url, self.http_error, "Error", None, None)
         if self.web_password and not authenticated:
             raise urllib.error.HTTPError(url, 401, "Unauthorized", None, None)
         return io.BytesIO(json.dumps(self._run(command)).encode())

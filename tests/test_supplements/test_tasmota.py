@@ -1969,6 +1969,7 @@ class TestCmdTasmotaScan:
             TasmotaDiscrepancy,
             TasmotaScanResult,
         )
+        m_cfg.return_value.tasmota.web_secret = ""
         m_scan.return_value = TasmotaScanResult(
             data={"plug1": _parsed(name="plug1")},
             discrepancies=[
@@ -1993,6 +1994,7 @@ class TestCmdTasmotaScan:
     ):
         from gdoc2netcfg.cli.main import cmd_tasmota_scan
         from gdoc2netcfg.supplements.tasmota import TasmotaScanResult
+        m_cfg.return_value.tasmota.web_secret = ""
         m_scan.return_value = TasmotaScanResult(
             data={"plug1": _parsed(name="plug1")}, discrepancies=[],
         )
